@@ -164,7 +164,15 @@ function normalizeArray(value: unknown): string[] {
 }
 
 async function fetchJson<T>(path: string, options: { revalidate?: number } = {}): Promise<T> {
+  const serviceToken = process.env.PRODUCT_API_TOKEN;
+  if (!serviceToken?.trim()) {
+    throw new Error("Missing required server environment variable: PRODUCT_API_TOKEN");
+  }
+
   const response = await fetch(`${apiBase()}${path}`, {
+    headers: {
+      "x-linmuse-service-token": serviceToken,
+    },
     ...(options.revalidate ? { next: { revalidate: options.revalidate } } : { cache: "no-store" as const }),
     signal: AbortSignal.timeout(8000),
   });
