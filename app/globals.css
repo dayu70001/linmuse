@@ -32,6 +32,10 @@ img {
     @apply mx-auto w-full max-w-7xl px-5 sm:px-8 lg:px-10;
   }
 
+  .lm-shell {
+    @apply mx-auto w-full max-w-[1360px] px-5 sm:px-8 lg:px-12;
+  }
+
   .eyebrow {
     @apply text-[10px] font-bold uppercase tracking-[0.18em] text-gold sm:text-[11px];
   }

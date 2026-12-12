@@ -1,0 +1,620 @@
+.headerLink {
+  position: relative;
+  height: 40px;
+  min-width: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--ink);
+}
+
+.headerLink svg,
+.cardButton svg,
+.detailButton svg,
+.primary svg,
+.secondary svg,
+.continue svg,
+.remove svg,
+.dialogClose svg,
+.shareLinkBox svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+.headerLabel {
+  display: none;
+  white-space: nowrap;
+  line-height: 1;
+}
+
+.badge {
+  position: absolute;
+  top: 3px;
+  right: 0;
+  background: var(--accent);
+  color: #ffffff;
+  min-width: 15px;
+  height: 15px;
+  border-radius: 8px;
+  padding-inline: 3px;
+  text-align: center;
+  font-size: 9px;
+  line-height: 15px;
+}
+
+.cardButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex: none;
+  width: 36px;
+  height: 32px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.cardButton[aria-pressed="true"] {
+  color: var(--accent);
+}
+
+.detailButton,
+.primary,
+.secondary {
+  display: inline-flex;
+  height: 44px;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding-inline: 16px;
+  border-radius: 2px;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.detailButton span,
+.primary span,
+.secondary span {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
+}
+
+.shareTrigger,
+.dialogButton {
+  height: 46px;
+}
+
+.detailButton,
+.primary {
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  color: #ffffff;
+}
+
+.detailButton:hover,
+.primary:hover {
+  background: #271e18;
+  border-color: #271e18;
+}
+
+.detailButton:disabled,
+.primary:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.secondary {
+  background: transparent;
+  border: 1px solid var(--accent);
+  color: var(--accent);
+}
+
+.secondary:hover {
+  background: var(--soft);
+}
+
+.detailButton {
+  width: 100%;
+}
+
+.detailButton[aria-pressed="true"] {
+  background: var(--soft);
+  border-color: var(--soft);
+  color: var(--accent);
+}
+
+.detailButton[aria-pressed="true"]:hover {
+  background: #e6e0d7;
+  border-color: #e6e0d7;
+}
+
+.page {
+  padding-block: 16px 44px;
+  min-height: calc(100dvh - 275px);
+}
+
+.manage {
+  max-width: 1120px;
+}
+
+.topHeader {
+  margin-bottom: 14px;
+}
+
+.continue {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  margin-bottom: 8px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  text-decoration: none;
+}
+
+.continue:hover {
+  color: var(--ink);
+}
+
+.items {
+  min-width: 0;
+}
+
+.title {
+  font-size: 25px;
+  font-weight: 500;
+  line-height: 1.25;
+  letter-spacing: -0.015em;
+}
+
+.countRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.countRow .count {
+  margin: 0;
+}
+
+.count,
+.note,
+.empty p {
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.count {
+  margin-block: 6px 12px;
+}
+
+.note {
+  margin-block: 10px;
+}
+
+.textAction {
+  color: var(--muted);
+  font-size: 13.5px;
+  font-weight: 400;
+  min-height: 36px;
+  padding-inline: 2px;
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.textAction:hover {
+  color: var(--ink);
+}
+
+.itemList {
+  overflow-y: auto;
+  overscroll-behavior-y: auto;
+  -webkit-overflow-scrolling: touch;
+  max-height: max(260px, calc(100dvh - 280px - env(safe-area-inset-bottom)));
+  min-height: 0;
+  padding-inline: 14px;
+  border: 1px solid #e4dfd7;
+  border-radius: 2px;
+  background: var(--surface);
+  scrollbar-width: thin;
+  scrollbar-color: #cfc8be transparent;
+}
+
+.itemList::-webkit-scrollbar {
+  width: 6px;
+}
+
+.itemList::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.itemList::-webkit-scrollbar-thumb {
+  background: #cfc8be;
+  border-radius: 999px;
+}
+
+.itemList:focus-visible {
+  outline: 2px solid var(--muted);
+  outline-offset: 2px;
+}
+
+.itemList ul {
+  display: block;
+}
+
+.row {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr) 44px;
+  align-items: center;
+  column-gap: 13px;
+  padding-block: 15px;
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
+
+.row:last-child {
+  border-bottom: 0;
+}
+
+.rowImageLink {
+  display: block;
+  width: 92px;
+  height: 92px;
+  flex-shrink: 0;
+}
+
+.row img,
+.rowImage {
+  display: block;
+  width: 100%;
+  height: 100%;
+  aspect-ratio: 1;
+  object-fit: contain;
+  background: var(--soft);
+  border-radius: 2px;
+}
+
+.rowImage {
+  width: 92px;
+  height: 92px;
+}
+
+.rowInfo {
+  min-width: 0;
+  padding-block: 2px;
+}
+
+.rowTitle {
+  display: block;
+  font-weight: 500;
+  font-size: 14px;
+  line-height: 1.42;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  text-decoration: none;
+}
+
+.rowTitle:hover:is(a) {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.rowCode {
+  margin-top: 5px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  margin-right: -8px;
+  justify-self: end;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.remove:hover {
+  color: var(--ink);
+}
+
+.sharePanel {
+  color: var(--ink);
+  background: var(--surface);
+}
+
+.sharePanel > .primary {
+  width: 100%;
+}
+
+.shareHint {
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.empty {
+  margin-block: 28px 14px;
+}
+
+.empty h2 {
+  font-size: 18px;
+  font-weight: 500;
+  margin-bottom: 6px;
+}
+
+.empty .secondary,
+.empty .primary {
+  margin-top: 16px;
+}
+
+.shareDialog,
+.confirmDialog {
+  border: 1px solid var(--line, #ddd8cf);
+  border-radius: 2px;
+  margin: auto;
+  color: var(--ink, #252623);
+  background: var(--surface, #faf9f6);
+  box-shadow: 0 14px 36px rgb(37 38 35 / 12%);
+}
+
+.confirmDialog {
+  width: min(360px, calc(100% - 32px));
+  padding: 20px;
+}
+
+.shareDialog {
+  width: min(480px, calc(100% - 32px));
+  padding: 26px;
+}
+
+.shareDialog::backdrop,
+.confirmDialog::backdrop {
+  background: rgb(37 38 35 / 26%);
+}
+
+.dialogHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.dialogHeader h2 {
+  font-size: 20px;
+  font-weight: 500;
+  line-height: 1.25;
+}
+
+.dialogClose {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  margin: -10px -10px -10px 0;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.dialogClose:hover {
+  color: var(--ink);
+}
+
+.dialogBody {
+  margin-top: 10px;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.shareLinkBox {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 45px;
+  margin-block: 18px 16px;
+  padding-inline: 12px;
+  background: var(--soft);
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  color: var(--muted);
+}
+
+.shareLinkBox input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  outline: 0;
+  color: var(--ink);
+  font-size: 13.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dialogActions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.dialogActionsSingle {
+  display: grid;
+  grid-template-columns: 1fr;
+  margin-top: 16px;
+}
+
+.statusNote {
+  margin-top: 12px;
+  color: var(--muted);
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+
+.expiryNote {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.sharedGrid {
+  margin-top: 18px;
+}
+
+@media (width < 768px) {
+  .sharePanel {
+    position: sticky;
+    bottom: 0;
+    z-index: 20;
+    margin-top: 22px;
+    padding-block: 12px max(12px, env(safe-area-inset-bottom));
+    background: var(--surface);
+  }
+
+  .sharePanel > :is(h2, p) {
+    display: none;
+  }
+
+  .shareDialog {
+    position: fixed;
+    inset: auto 0 0 0;
+    width: 100%;
+    max-width: none;
+    margin: 0;
+    border: 0;
+    border-top: 1px solid var(--line);
+    border-radius: 8px 8px 0 0;
+    padding: 22px 20px max(24px, calc(16px + env(safe-area-inset-bottom)));
+    box-shadow: 0 -10px 28px rgb(37 38 35 / 12%);
+  }
+}
+
+@media (max-height: 540px) and (width < 768px) {
+  .itemList {
+    max-height: none;
+    overflow-y: visible;
+  }
+
+  .sharePanel {
+    position: static;
+  }
+}
+
+@media (min-width: 768px) {
+  .page {
+    padding-block: 24px 56px;
+    min-height: calc(100dvh - 245px);
+  }
+
+  .topHeader {
+    margin-bottom: 18px;
+  }
+
+  .title {
+    font-size: 28px;
+  }
+
+  .managementLayout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 310px;
+    gap: 36px;
+    align-items: start;
+  }
+
+  .itemList {
+    max-height: max(360px, calc(100dvh - 290px));
+    overscroll-behavior-y: contain;
+    padding-inline: 18px;
+  }
+
+  .sharePanel {
+    position: sticky;
+    top: 96px;
+    padding-top: 44px;
+  }
+
+  .sharePanel h2 {
+    font-size: 21px;
+    font-weight: 500;
+    line-height: 1.25;
+  }
+
+  .shareHint {
+    margin-block: 10px 22px;
+  }
+
+  .shareDialog .dialogHeader h2 {
+    font-size: 22px;
+  }
+
+  .confirmDialog {
+    width: min(420px, calc(100% - 32px));
+    padding: 24px;
+  }
+}
+
+@media (min-width: 1100px) {
+  .headerLink {
+    color: var(--muted);
+  }
+
+  .managementLayout {
+    grid-template-columns: minmax(0, 1fr) 350px;
+    gap: 52px;
+  }
+
+  .sharePanel {
+    top: 112px;
+  }
+
+  .row {
+    grid-template-columns: 98px minmax(0, 1fr) 44px;
+    column-gap: 16px;
+    padding-block: 15px;
+  }
+
+  .rowImageLink,
+  .rowImage {
+    width: 98px;
+    height: 98px;
+  }
+
+  .rowTitle {
+    font-size: 14.5px;
+  }
+}
+
+@media (min-width: 1250px) {
+  .headerLabel {
+    display: inline;
+    font-size: 13px;
+  }
+
+  .headerLink {
+    padding-inline: 8px 0;
+  }
+
+  .badge {
+    display: none;
+  }
+}

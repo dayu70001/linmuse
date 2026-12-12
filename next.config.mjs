@@ -3,6 +3,8 @@ if (process.env.VERCEL_PREVIEW_COMMENTS_ENABLED === "1") {
 }
 
 /** @type {import('next').NextConfig} */
-const nextConfig = {};
+const nextConfig = {
+  devIndicators: false,
+};
 
 export default nextConfig;

@@ -3,6 +3,10 @@ node_modules
 out
 dist
 .env*.local
+/.local-data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
 .vercel
 *.log
 wecatalog-debug-log.txt

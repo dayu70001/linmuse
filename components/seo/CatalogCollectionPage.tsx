@@ -30,7 +30,7 @@ export function createCatalogCollectionMetadata(
   const page = parseCollectionPage(rawPage);
   const pageSuffix = page && page > 1 ? ` - Page ${page}` : "";
   const title = pageSuffix
-    ? `${config.h1} Collection${pageSuffix} | LM Dkbrand`
+    ? `${config.h1} Collection${pageSuffix} | LINMUSE`
     : config.title;
   const path = page && page > 1 ? `/catalog/${config.slug}?page=${page}` : `/catalog/${config.slug}`;
   const canonical = buildCanonical(path);

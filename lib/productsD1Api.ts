@@ -5,6 +5,8 @@ import {
   isVisibleTaxonomyValue,
   sortBrands,
   sortCategories,
+  isAllowedSubcategoryForCategory,
+  canonicalizeBrand,
 } from "@/lib/catalogTaxonomy";
 import type {
   CatalogActiveFilters,
@@ -279,6 +281,7 @@ function mapD1Product(row: D1ListProduct | D1DetailProduct): CatalogProduct {
     category: normalizeCategory(row.category),
     subcategory: clean(row.subcategory) || null,
     brand: clean(row.brand) || null,
+    color: clean(row.color) || null,
     model: clean(row.model) || null,
     title_en: clean(row.title || row.product_code || "Selected Product"),
     title_cn: null,
@@ -379,7 +382,14 @@ async function getLimitedNewArrivalsFromD1(
 
   // Global sort by true recency across the merged categories — this is what
   // makes "All" reflect the real import order instead of category slots.
-  const cleanRows = removeClearlyWrongProducts(sortNewestProducts(rows)).slice(0, NEW_ARRIVALS_TOTAL_LIMIT);
+  const cleanRows = removeClearlyWrongProducts(sortNewestProducts(rows)).slice(0, NEW_ARRIVALS_TOTAL_LIMIT)
+    .filter((product) => {
+      const search = normalized.search.toLowerCase();
+      return (!normalized.subcategory || product.subcategory === normalized.subcategory)
+        && (!normalized.brand || product.brand === normalized.brand)
+        && (!normalized.model || product.model === normalized.model)
+        && (!search || `${product.product_code} ${product.title_en} ${product.seo_content?.display_title || ""}`.toLowerCase().includes(search));
+    });
   const total = cleanRows.length;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const safePage = Math.min(Math.max(1, page), totalPages);
@@ -399,11 +409,63 @@ async function getLimitedNewArrivalsFromD1(
 export async function getCatalogProductsFromD1(filters: CatalogFilters = {}): Promise<CatalogProductsResult> {
   const page = parsePage(filters.page);
   const pageSize = filters.pageSize || 25;
-  const initialOptions = await getD1FilterOptions(clean(filters.category) || ALL_CATEGORY);
+  const requestedCategory = clean(filters.category);
+  const initialOptions = await getD1FilterOptions(requestedCategory || ALL_CATEGORY);
+  const groups = Object.fromEntries(await Promise.all(initialOptions.categories.filter(c => c !== ALL_CATEGORY).map(async c => {
+    const options = await getD1FilterOptions(c);
+    return [c, options.subcategories.filter(value => isAllowedSubcategoryForCategory(c, value))] as const;
+  })));
+  if (requestedCategory.toLowerCase() === "fragrances") {
+    return {
+      ...emptyD1CatalogResult(
+        1,
+        pageSize,
+        { category: "Fragrances", subcategory: "", brand: "", model: "", search: clean(filters.search) },
+        { ...initialOptions, subcategories: [], brands: [], models: [] },
+      ),
+      subcategoryGroups: groups,
+    };
+  }
   const normalized = normalizeActiveFilters(filters, initialOptions);
+  const scopedOptions = await fetchJson<D1FiltersResponse>(`/filters${queryString({category: normalized.category, subcategory: normalized.subcategory, categories: filters.categories, subcategories: filters.subcategories, search: filters.search})}`, { revalidate: REVALIDATE_FILTERS_SECONDS }).catch((): D1FiltersResponse => ({}));
+  initialOptions.brands = sortBrands(scopedOptions.brands || []);
   if (filters.onlyNew) {
     try {
-      return await getLimitedNewArrivalsFromD1(page, pageSize, initialOptions, normalized);
+      const result = await getLimitedNewArrivalsFromD1(1, 250, initialOptions, { ...normalized, search: "", brand: "", subcategory: "" });
+      const parse = (value?: string | null): string[] => { try { const parsed = JSON.parse(value || "[]"); return Array.isArray(parsed) ? parsed.filter(x => typeof x === "string") : []; } catch { return []; } };
+      const categories = parse(filters.categories), subs = parse(filters.subcategories), brands = parse(filters.brands);
+      const bagAliases: Record<string, string[]> = {
+        Handbags: ["Handbags", "Handbag"],
+        "Shoulder Bags": ["Shoulder Bags"],
+        "Crossbody Bags": ["Crossbody Bags", "Crossbody & Shoulder Bags"],
+        "Tote Bags": ["Tote Bags", "Tote"],
+        "Travel Bags": ["Travel Bags", "Travel", "Keepall"],
+        Backpacks: ["Backpacks", "Backpack"],
+        "Wallets & Cardholders": ["Wallets & Cardholders", "Wallets & Small Leather Goods", "Wallet", "Card Holder", "Cardholder"],
+        Clutches: ["Clutches", "Clutch"],
+      };
+      const subMatches = (p: CatalogProduct) => subs.some(raw => {
+        try {
+          const pair = JSON.parse(raw);
+          if (!Array.isArray(pair) || pair.length !== 2) return false;
+          const [owner, sub] = pair;
+          if (p.category !== owner) return false;
+          const allowed = owner === "Bags" ? bagAliases[sub] || [sub] : [sub];
+          return allowed.includes(p.subcategory || "");
+        } catch {
+          return false;
+        }
+      });
+      const scopedRows = result.products.filter(p =>
+        (!(categories.length || subs.length) || categories.includes(p.category) || subMatches(p))
+        && (!normalized.subcategory || p.subcategory === normalized.subcategory)
+        && (!normalized.search || `${p.product_code} ${p.title_en} ${p.seo_content?.display_title || ""} ${p.brand || ""} ${p.model || ""}`.toLowerCase().includes(normalized.search.toLowerCase()))
+      );
+      initialOptions.brands = sortBrands(scopedRows.map(p => p.brand || ""));
+      const rows = scopedRows.filter(p => (!brands.length || brands.includes(canonicalizeBrand(p.brand))) && (!normalized.brand || canonicalizeBrand(p.brand) === normalized.brand));
+      if (filters.sort === "oldest") rows.reverse();
+      const totalPages = Math.max(1, Math.ceil(rows.length / pageSize)), safePage = Math.min(page, totalPages);
+      return { ...result, products: rows.slice((safePage - 1) * pageSize, safePage * pageSize), page: safePage, pageSize, total: rows.length, totalPages, filters: normalized, subcategoryGroups: groups };
     } catch {
       return emptyD1CatalogResult(page, pageSize, normalized, initialOptions);
     }
@@ -420,6 +482,7 @@ export async function getCatalogProductsFromD1(filters: CatalogFilters = {}): Pr
       search: filters.onlyNew ? "" : normalized.search,
       page,
       pageSize,
+      categories: filters.categories, subcategories: filters.subcategories, brands: filters.brands, sort: filters.sort,
     })}`, { revalidate: REVALIDATE_CATALOG_SECONDS });
   } catch {
     return emptyD1CatalogResult(page, pageSize, normalized, initialOptions);
@@ -435,7 +498,8 @@ export async function getCatalogProductsFromD1(filters: CatalogFilters = {}): Pr
     pageSize: Number(response.pageSize || pageSize),
     totalPages: Number(response.totalPages || Math.max(1, Math.ceil(Number(response.total || 0) / pageSize))),
     filters: normalized,
-    filterOptions,
+    filterOptions: { ...filterOptions, brands: initialOptions.brands },
+    subcategoryGroups: groups,
   };
 }
 
@@ -517,4 +581,10 @@ export async function getCatalogCollectionProductsFromD1({
 export async function getCatalogProductBySlugFromD1(slugOrCode: string) {
   const product = await fetchJson<D1DetailProduct>(`/product/${encodeURIComponent(slugOrCode)}`, { revalidate: REVALIDATE_PRODUCT_SECONDS });
   return mapD1Product(product);
+}
+
+export async function getRelatedProductsFromD1(code: string) {
+  if (!isD1WorkerProductSource()) return [];
+  const response = await fetchJson<D1CatalogResponse>(`/related${queryString({ code })}`, { revalidate: 300 });
+  return (response.products || []).map(mapD1Product);
 }

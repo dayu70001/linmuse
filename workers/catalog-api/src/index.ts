@@ -1,3 +1,5 @@
+import { PRODUCT_CODE, PRODUCT_LOOKUP_LIMIT, readSelectionRequest, SELECTION_TOKEN, SHARE_LIMIT } from "../../../lib/selectionPolicy.mjs";
+
 type D1Result<T = unknown> = {
   results?: T[];
 };
@@ -6,6 +8,7 @@ type D1PreparedStatement = {
   bind: (...values: unknown[]) => D1PreparedStatement;
   first: <T = unknown>() => Promise<T | null>;
   all: <T = unknown>() => Promise<D1Result<T>>;
+  run?: () => Promise<{ meta?: { changes?: number } }>;
 };
 
 type D1Database = {
@@ -14,6 +17,38 @@ type D1Database = {
 
 export interface Env {
   DB: D1Database;
+  SELECTION_DB?: D1Database;
+  CATALOG_API_AUTH_ENFORCED?: string;
+  CATALOG_API_TOKEN?: string;
+}
+
+const SERVICE_TOKEN_HEADER = "x-linmuse-service-token";
+const textEncoder = new TextEncoder();
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const bytesA = textEncoder.encode(a);
+  const bytesB = textEncoder.encode(b);
+  const maxLen = Math.max(bytesA.length, bytesB.length);
+  let diff = bytesA.length ^ bytesB.length;
+  for (let i = 0; i < maxLen; i += 1) {
+    diff |= (bytesA[i] ?? 0) ^ (bytesB[i] ?? 0);
+  }
+  return diff === 0;
+}
+
+function isAuthEnforced(env: Env): boolean {
+  const flag = String(env.CATALOG_API_AUTH_ENFORCED ?? "").trim().toLowerCase();
+  // Fail-closed by default: only explicit "false" or "0" disables enforcement (for explicit local dev opt-out).
+  return flag !== "false" && flag !== "0";
+}
+
+function isAuthorizedRequest(request: Request, env: Env): boolean {
+  if (!isAuthEnforced(env)) return true;
+  const expected = String(env.CATALOG_API_TOKEN ?? "").trim();
+  if (!expected) return false;
+  const provided = String(request.headers.get(SERVICE_TOKEN_HEADER) ?? "").trim();
+  if (!provided) return false;
+  return timingSafeStringEqual(provided, expected);
 }
 
 type ExecutionCtx = {
@@ -185,9 +220,9 @@ const IGNORED_CACHE_PARAMS = new Set([
 // Only these business params are allowed into the normalized cache key for each
 // endpoint. Anything else (including the ignored set above) is dropped.
 const ALLOWED_CACHE_PARAMS: Record<string, readonly string[]> = {
-  catalog: ["category", "subcategory", "brand", "model", "search", "page", "pageSize"],
+  catalog: ["category", "subcategory", "brand", "model", "search", "page", "pageSize", "categories", "subcategories", "brands", "sort"],
   latest: ["category", "page", "pageSize"],
-  filters: ["category"],
+  filters: ["category", "subcategory", "categories", "subcategories", "search"],
   "sitemap-products": ["page", "pageSize"],
 };
 
@@ -229,7 +264,7 @@ function normalizedCacheKey(request: Request, endpoint: string, pathOverride?: s
   for (const name of allowed) {
     const raw = src.searchParams.get(name);
     if (raw == null) continue;
-    const value = clean(raw, 200);
+    const value = clean(raw, 4000);
     if (!value || IGNORED_CACHE_PARAMS.has(name)) continue;
     pairs.push([name, value]);
   }
@@ -377,16 +412,30 @@ function addOptionalFilters(url: URL, query: QueryBuild, options: { includeSearc
   const model = clean(url.searchParams.get("model"));
   const search = clean(url.searchParams.get("search"), 180);
 
+  const readList = (name: string) => parseJsonArray(url.searchParams.get(name)).filter((value): value is string => typeof value === "string" && value.length > 0).slice(0, 100);
+  const categories = readList("categories");
+  const subcategories = readList("subcategories");
+  const selectedBrands = readList("brands");
   if (includeCategory && category) {
     query.where.push("category = ?");
     query.params.push(category);
   }
-  if (subcategory) {
+  if (subcategories.length || categories.length) {
+    const pairs = subcategories.flatMap(value => { try { const pair = JSON.parse(value); return Array.isArray(pair) && pair.length === 2 && pair.every(x => typeof x === "string") ? [pair as string[]] : []; } catch { return []; } });
+    const clauses = categories.map(() => "category = ?");
+    const values: string[] = [...categories];
+    for (const [owner, sub] of pairs) {
+      const aliases = owner === "Bags" ? BAG_SUBCATEGORY_ALIASES[sub] || [sub] : [sub];
+      clauses.push(`(category = ? AND subcategory IN (${aliases.map(() => "?").join(", ")}))`);
+      values.push(owner, ...aliases);
+    }
+    if (clauses.length) { query.where.push(`(${clauses.join(" OR ")})`); query.params.push(...values); }
+  } else if (subcategory) {
     query.where.push("subcategory = ?");
     query.params.push(subcategory);
   }
-  if (brand) {
-    const brands = brandFilterValues(brand);
+  if (selectedBrands.length || brand) {
+    const brands = [...new Set((selectedBrands.length ? selectedBrands : [brand]).flatMap(brandFilterValues))];
     if (brands.length > 1) {
       query.where.push(`brand IN (${brands.map(() => "?").join(", ")})`);
       query.params.push(...brands);
@@ -420,7 +469,6 @@ function qualifyWhereForJoin(clause: string): string {
 async function listProducts(env: Env, url: URL, options: { latest?: boolean } = {}) {
   const page = positiveInt(url.searchParams.get("page"), 1, 100000);
   const pageSize = positiveInt(url.searchParams.get("pageSize"), 25, 50);
-  const offset = (page - 1) * pageSize;
   const query = baseWhere();
   addOptionalFilters(url, query, { includeSearch: !options.latest });
   const where = whereSql(query);
@@ -438,7 +486,8 @@ async function listProducts(env: Env, url: URL, options: { latest?: boolean } = 
   // display_title when an approved SEO row exists. Only ONE extra column is
   // exposed (seo_display_title) to keep list payloads small.
   const qualifiedWhere = where ? `WHERE ${query.where.map(qualifyWhereForJoin).join(" AND ")}` : "";
-  const qualifiedSort = SORT_SQL.replace(PRODUCTS_COLUMN_RE, "p.$1");
+  const direction = url.searchParams.get("sort") === "oldest" ? "ASC" : "DESC";
+  const qualifiedSort = options.latest ? SORT_SQL.replace(PRODUCTS_COLUMN_RE, "p.$1") : `ORDER BY COALESCE(NULLIF(p.imported_at, ''), p.created_at) ${direction}, p.product_code ${direction}`;
   const products = await env.DB
     .prepare(
       `SELECT ${LIGHT_QUALIFIED}, seo.display_title AS seo_display_title ` +
@@ -459,6 +508,229 @@ async function listProducts(env: Env, url: URL, options: { latest?: boolean } = 
     },
     CACHE_CATALOG,
   );
+}
+
+async function relatedProducts(env: Env, code: string) {
+  const source = await env.DB.prepare(
+    "SELECT category, subcategory, brand FROM products WHERE product_code = ? AND status = 'published' AND is_active = 1",
+  ).bind(code).first<{ category: string; subcategory: string | null; brand: string | null }>();
+  if (!source) return json({ products: [] });
+
+  const { category, subcategory, brand } = source;
+  const result = await env.DB.prepare(
+    `SELECT ${LIGHT_QUALIFIED}, seo.display_title AS seo_display_title
+     FROM products p LEFT JOIN product_seo_content seo ON seo.product_code = p.product_code
+     WHERE p.status = 'published' AND p.is_active = 1 AND p.category = ? AND p.product_code <> ?
+     ORDER BY CASE WHEN p.subcategory = ? AND p.brand = ? THEN 0 WHEN p.subcategory = ? THEN 1 ELSE 2 END,
+       COALESCE(NULLIF(p.imported_at, ''), p.created_at) DESC, p.product_code DESC LIMIT 6`,
+  ).bind(category, code, subcategory?.trim() || null, brand?.trim() || null, subcategory?.trim() || null).all();
+  return json({ products: result.results || [] });
+}
+
+async function selectionProducts(db: D1Database, codes: string[]) {
+  const products = new Map<string, unknown>();
+  for (let offset = 0; offset < codes.length; offset += PRODUCT_LOOKUP_LIMIT) {
+    const batch = codes.slice(offset, offset + PRODUCT_LOOKUP_LIMIT);
+    const response = await db.prepare(
+      `SELECT p.product_code, p.slug, COALESCE(NULLIF(seo.display_title, ''), p.title) AS title_en, p.main_thumbnail_url
+       FROM products p LEFT JOIN product_seo_content seo ON seo.product_code = p.product_code
+       WHERE p.status = 'published' AND p.is_active = 1 AND p.product_code IN (${batch.map(() => "?").join(", ")})`,
+    ).bind(...batch).all<{ product_code: string }>();
+    for (const row of response.results || []) products.set(row.product_code, row);
+  }
+  return codes.flatMap(code => products.has(code) ? [products.get(code)] : []);
+}
+
+type ScheduledController = {
+  scheduledTime: number;
+  cron: string;
+};
+
+const SHARE_TTL_MS = 24 * 60 * 60 * 1000;
+const RATE_LIMIT_IP_MINUTE_WINDOW_MS = 60 * 1000;
+const RATE_LIMIT_IP_MINUTE_MAX = 5;
+const RATE_LIMIT_IP_HOUR_WINDOW_MS = 60 * 60 * 1000;
+const RATE_LIMIT_IP_HOUR_MAX = 30;
+const RATE_LIMIT_GLOBAL_10M_WINDOW_MS = 10 * 60 * 1000;
+const RATE_LIMIT_GLOBAL_10M_MAX = 300;
+const CLEANUP_BATCH_SIZE = 500;
+const CLEANUP_MAX_BATCHES = 20;
+const CLIENT_IP_HEADER = "x-linmuse-client-ip";
+
+async function hashClientIp(rawIp: string, env: Env): Promise<string> {
+  const salt = String(env.CATALOG_API_TOKEN ?? "linmuse-local-rate-salt").trim() || "linmuse-local-rate-salt";
+  const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(`${salt}:${rawIp}`));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function resolveTrustedClientIp(request: Request): string {
+  // Worker routes are authenticated via x-linmuse-service-token, so x-linmuse-client-ip
+  // can only be provided by the trusted Next.js server after reading platform headers.
+  const forwardedByServer = clean(request.headers.get(CLIENT_IP_HEADER), 64);
+  if (forwardedByServer) return forwardedByServer;
+  const cfIp = clean(request.headers.get("cf-connecting-ip"), 64);
+  if (cfIp) return cfIp;
+  return "";
+}
+
+async function createSelection(request: Request, env: Env) {
+  const store = env.SELECTION_DB;
+  if (!store) return json({ error: "Sharing is temporarily unavailable." }, 503);
+  const body = await readSelectionRequest(request);
+  if (body.status !== 200) return json({ error: body.status === 413 ? "The selection request is too large." : "Send a valid JSON selection." }, body.status);
+  const incoming: unknown = body.value?.codes;
+  if (!Array.isArray(incoming) || incoming.length === 0 || incoming.some(code => typeof code !== "string" || !PRODUCT_CODE.test(code))) {
+    return json({ error: "Choose at least one valid product to share." }, 400);
+  }
+  const codes = [...new Set(incoming as string[])];
+  if (codes.length > SHARE_LIMIT) return json({ error: `Share up to ${SHARE_LIMIT} products at a time.` }, 422);
+
+  const now = Date.now();
+  const expiresAt = now + SHARE_TTL_MS;
+  const globalWindowStart = now - RATE_LIMIT_GLOBAL_10M_WINDOW_MS;
+
+  // 1. Check global 10-minute cap before running product queries.
+  const globalAttempts = await store
+    .prepare("SELECT COUNT(*) AS count FROM shared_selections WHERE created_at > ?")
+    .bind(globalWindowStart)
+    .first<{ count: number }>();
+  if ((globalAttempts?.count || 0) >= RATE_LIMIT_GLOBAL_10M_MAX) {
+    return rateLimitedSelection(600);
+  }
+
+  // 2. Enforce atomic per-IP minute (5/min) and hour (30/hr) caps using a one-way hashed IP.
+  const clientIp = resolveTrustedClientIp(request);
+  if (clientIp) {
+    const ipHash = await hashClientIp(clientIp, env);
+    const minuteStart = now - RATE_LIMIT_IP_MINUTE_WINDOW_MS;
+    const hourStart = now - RATE_LIMIT_IP_HOUR_WINDOW_MS;
+    const rateRow = await store
+      .prepare(
+        `INSERT INTO selection_rate_limits (ip_hash, created_at, expires_at)
+         SELECT ?, ?, ?
+         WHERE (SELECT COUNT(*) FROM selection_rate_limits WHERE ip_hash = ? AND created_at > ?) < ?
+           AND (SELECT COUNT(*) FROM selection_rate_limits WHERE ip_hash = ? AND created_at > ?) < ?
+         RETURNING id`,
+      )
+      .bind(
+        ipHash,
+        now,
+        now + RATE_LIMIT_IP_HOUR_WINDOW_MS,
+        ipHash,
+        minuteStart,
+        RATE_LIMIT_IP_MINUTE_MAX,
+        ipHash,
+        hourStart,
+        RATE_LIMIT_IP_HOUR_MAX,
+      )
+      .first<{ id: number }>();
+
+    if (!rateRow) {
+      const minuteStats = await store
+        .prepare("SELECT COUNT(*) AS count, MIN(created_at) AS oldest FROM selection_rate_limits WHERE ip_hash = ? AND created_at > ?")
+        .bind(ipHash, minuteStart)
+        .first<{ count: number; oldest: number | null }>();
+      if ((minuteStats?.count || 0) >= RATE_LIMIT_IP_MINUTE_MAX) {
+        const retrySec = minuteStats?.oldest
+          ? Math.max(1, Math.min(60, Math.ceil((minuteStats.oldest + RATE_LIMIT_IP_MINUTE_WINDOW_MS - now) / 1000)))
+          : 60;
+        return rateLimitedSelection(retrySec);
+      }
+      const hourStats = await store
+        .prepare("SELECT MIN(created_at) AS oldest FROM selection_rate_limits WHERE ip_hash = ? AND created_at > ?")
+        .bind(ipHash, hourStart)
+        .first<{ oldest: number | null }>();
+      const retrySec = hourStats?.oldest
+        ? Math.max(1, Math.min(3600, Math.ceil((hourStats.oldest + RATE_LIMIT_IP_HOUR_WINDOW_MS - now) / 1000)))
+        : 3600;
+      return rateLimitedSelection(retrySec);
+    }
+  }
+
+  if ((await selectionProducts(env.DB, codes)).length !== codes.length) {
+    return json({ error: "Some selected products are unavailable. Remove them before sharing." }, 422);
+  }
+
+  const token = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))))
+    .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+  // One atomic statement keeps the global 10-minute creation cap valid across concurrent requests.
+  const saved = await store
+    .prepare(
+      `INSERT INTO shared_selections (token, created_at, expires_at, product_count, version, product_codes)
+       SELECT ?, ?, ?, ?, 1, ?
+       WHERE (SELECT COUNT(*) FROM shared_selections WHERE created_at > ?) < ?
+       RETURNING token`,
+    )
+    .bind(token, now, expiresAt, codes.length, JSON.stringify(codes), globalWindowStart, RATE_LIMIT_GLOBAL_10M_MAX)
+    .first();
+
+  return saved ? json({ token, expiresAt }, 201) : rateLimitedSelection(600);
+}
+
+function rateLimitedSelection(retryAfterSeconds = 60) {
+  const response = json({ error: "Too many share links were created. Please wait a moment and try again." }, 429);
+  response.headers.set("retry-after", String(Math.max(1, Math.floor(retryAfterSeconds))));
+  return response;
+}
+
+async function readSharedSelection(env: Env, token: string) {
+  if (!SELECTION_TOKEN.test(token)) return json({ error: "This selection is no longer available." }, 404);
+  if (!env.SELECTION_DB) return json({ error: "Sharing is temporarily unavailable." }, 503);
+  const row = await env.SELECTION_DB
+    .prepare("SELECT created_at, expires_at, product_count, product_codes FROM shared_selections WHERE token = ? AND version = 1")
+    .bind(token)
+    .first<{ created_at: number; expires_at: number | null; product_count: number; product_codes: string }>();
+  if (!row) return json({ error: "This selection is no longer available." }, 404);
+  const expiresAt = typeof row.expires_at === "number" ? row.expires_at : row.created_at + SHARE_TTL_MS;
+  if (Date.now() >= expiresAt) {
+    return json({ error: "This selection has expired.", expired: true }, 410);
+  }
+  return json({ total: row.product_count, expiresAt, products: await selectionProducts(env.DB, JSON.parse(row.product_codes)) });
+}
+
+export async function cleanupExpiredSelections(env: Env, now = Date.now()) {
+  const store = env.SELECTION_DB;
+  if (!store) return { deletedSelections: 0, deletedRateLimits: 0 };
+
+  let deletedSelections = 0;
+  let deletedRateLimits = 0;
+
+  for (let i = 0; i < CLEANUP_MAX_BATCHES; i += 1) {
+    const stmt = store
+      .prepare(
+        `DELETE FROM shared_selections
+         WHERE token IN (
+           SELECT token FROM shared_selections
+           WHERE COALESCE(expires_at, created_at + ?) <= ?
+           LIMIT ?
+         )`,
+      )
+      .bind(SHARE_TTL_MS, now, CLEANUP_BATCH_SIZE);
+    const res = stmt.run ? await stmt.run() : await stmt.all();
+    const changes = Number((res as { meta?: { changes?: number } })?.meta?.changes || 0);
+    deletedSelections += changes;
+    if (changes < CLEANUP_BATCH_SIZE) break;
+  }
+
+  for (let i = 0; i < CLEANUP_MAX_BATCHES; i += 1) {
+    const stmt = store
+      .prepare(
+        `DELETE FROM selection_rate_limits
+         WHERE id IN (
+           SELECT id FROM selection_rate_limits
+           WHERE expires_at <= ?
+           LIMIT ?
+         )`,
+      )
+      .bind(now, CLEANUP_BATCH_SIZE);
+    const res = stmt.run ? await stmt.run() : await stmt.all();
+    const changes = Number((res as { meta?: { changes?: number } })?.meta?.changes || 0);
+    deletedRateLimits += changes;
+    if (changes < CLEANUP_BATCH_SIZE) break;
+  }
+
+  return { deletedSelections, deletedRateLimits };
 }
 
 function sitemapLastModified(row: SitemapProductRow) {
@@ -618,11 +890,18 @@ async function filters(env: Env, url: URL) {
     .bind("published", 1)
     .all<{ value: string; count: number }>();
   const categories = (categoriesRows.results || []).map((row) => ({ value: row.value, count: row.count }));
-  const [subcategories, brands, models] = await Promise.all([
+  const [subcategories, , models] = await Promise.all([
     distinctValues(env, "subcategory", category),
     distinctValues(env, "brand", category),
     distinctValues(env, "model", category),
   ]);
+  const brandQuery = baseWhere();
+  const brandUrl = new URL(url);
+  brandUrl.searchParams.delete("brand"); brandUrl.searchParams.delete("brands");
+  addOptionalFilters(brandUrl, brandQuery);
+  brandQuery.where.push("brand IS NOT NULL", "brand != ''");
+  const brandRows = await env.DB.prepare(`SELECT brand AS value, COUNT(*) AS count FROM products ${whereSql(brandQuery)} GROUP BY brand`).bind(...brandQuery.params).all<{ value: string; count: number }>();
+  const brands = brandRows.results || [];
   const cleanSubcategories = aggregateCanonicalCounts(
     subcategories,
     (value) => canonicalSubcategory(category, value),
@@ -648,19 +927,42 @@ async function filters(env: Env, url: URL) {
   );
 }
 
-export default {
+const catalogApiWorker = {
   async fetch(request: Request, env: Env, ctx: ExecutionCtx): Promise<Response> {
+    const url = new URL(request.url);
+    const pathname = url.pathname.replace(/\/+$/, "") || "/";
     if (request.method === "OPTIONS") return json({ ok: true });
+    if (pathname === "/health" && (request.method === "GET" || request.method === "HEAD")) {
+      return json({ ok: true });
+    }
+    if (!isAuthorizedRequest(request, env)) {
+      return json({ error: "Unauthorized" }, 403);
+    }
+    if (pathname === "/selections" || pathname.startsWith("/selections/")) {
+      try {
+        if (pathname === "/selections" && request.method === "POST") return await createSelection(request, env);
+        if (pathname.startsWith("/selections/") && ["GET", "HEAD"].includes(request.method)) return await readSharedSelection(env, pathname.slice(12));
+        return json({ error: "Not found" }, 404);
+      } catch {
+        return json({ error: "Sharing is temporarily unavailable." }, 503);
+      }
+    }
     // Cache GET and HEAD (curl -I). Everything else bypasses the cache entirely.
     if (request.method !== "GET" && request.method !== "HEAD") {
       return json({ error: "Method not allowed" }, 405);
     }
 
-    const url = new URL(request.url);
-    const pathname = url.pathname.replace(/\/+$/, "") || "/";
-
     try {
-      if (pathname === "/health") return json({ ok: true });
+      if (pathname === "/related") return await relatedProducts(env, clean(url.searchParams.get("code"), 160));
+
+      if (pathname === "/selection-products") {
+        const raw = url.searchParams.getAll("code");
+        const codes = [...new Set(raw)];
+        if (!codes.length || raw.length > PRODUCT_LOOKUP_LIMIT || codes.some(code => !PRODUCT_CODE.test(code))) {
+          return json({ error: "Invalid product references." }, 400);
+        }
+        return json({ products: await selectionProducts(env.DB, codes) });
+      }
 
       if (pathname === "/catalog") {
         const page = positiveInt(url.searchParams.get("page"), 1, 100000);
@@ -721,4 +1023,13 @@ export default {
       return json({ error: error instanceof Error ? error.message : "Internal error" }, 500);
     }
   },
+  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionCtx): Promise<void> {
+    ctx.waitUntil(
+      cleanupExpiredSelections(env).catch(() => {
+        // Cleanup failures must never disrupt scheduled runtime or catalog traffic.
+      }),
+    );
+  },
 };
+
+export default catalogApiWorker;

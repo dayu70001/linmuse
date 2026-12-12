@@ -26,8 +26,7 @@ export type SeoLandingContent = {
 
 const relatedLinks = [
   { label: "Browse the Catalog", href: "/catalog" },
-  { label: "Shipping Proof", href: "/shipping-proof" },
-  { label: "Track Your Order", href: "/track-order" },
+  { label: "Help Centre", href: "/help" },
   { label: "Retail & Wholesale Guide", href: "/wholesale-guide" },
 ];
 

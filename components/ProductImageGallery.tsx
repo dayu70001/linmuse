@@ -1,88 +1,99 @@
 "use client";
 
-import { X } from "lucide-react";
-import { useState } from "react";
+import { ChevronLeft, ChevronRight, X } from "lucide-react";
+import { useEffect, useRef, useState, type KeyboardEvent, type TouchEvent } from "react";
+import styles from "./ProductDetail.module.css";
 
-export function ProductImageGallery({
-  images,
-  thumbnailImages,
-  title,
-}: {
-  images: string[];
-  thumbnailImages?: string[];
-  title: string;
-}) {
-  const cleanImages = Array.from(new Set(images.filter(Boolean)));
-  const cleanThumbnails = thumbnailImages?.filter(Boolean) || [];
-  const [activeIndex, setActiveIndex] = useState(0);
-  const [lightboxOpen, setLightboxOpen] = useState(false);
-  const activeImage = cleanImages[activeIndex] || cleanImages[0];
+export function ProductImageGallery({ images, title }: { images: string[]; title: string }) {
+  const [index, setIndex] = useState(0);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const opener = useRef<HTMLButtonElement>(null);
+  const touch = useRef<{ x: number; y: number } | null>(null);
+  const swiped = useRef(false);
+  const overflow = useRef<string | null>(null);
 
-  if (!activeImage) {
-    return null;
+  function unlock() {
+    if (overflow.current === null) return;
+    document.body.style.overflow = overflow.current;
+    overflow.current = null;
   }
 
+  useEffect(() => () => {
+    if (overflow.current !== null) document.body.style.overflow = overflow.current;
+  }, []);
+
+  function move(direction: number) {
+    if (images.length < 2) return;
+    setIndex(current => (current + direction + images.length) % images.length);
+  }
+
+  function onKey(event: KeyboardEvent) {
+    if (images.length < 2 || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) return;
+    event.preventDefault();
+    move(event.key === "ArrowLeft" ? -1 : 1);
+  }
+
+  function onTouchStart(event: TouchEvent) {
+    swiped.current = false;
+    const point = event.touches[0];
+    touch.current = event.touches.length === 1 ? { x: point.clientX, y: point.clientY } : null;
+  }
+
+  function onTouchEnd(event: TouchEvent) {
+    const start = touch.current;
+    touch.current = null;
+    if (!start || images.length < 2) return;
+    const point = event.changedTouches[0];
+    const dx = point.clientX - start.x;
+    const dy = point.clientY - start.y;
+    if (Math.abs(dx) < 40 || Math.abs(dx) < Math.abs(dy) * 1.4) return;
+    swiped.current = true;
+    move(dx < 0 ? 1 : -1);
+  }
+
+  function openViewer() {
+    if (!dialog.current || dialog.current.open) return;
+    dialog.current.showModal();
+    overflow.current = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+  }
+
+  function closeViewer() {
+    unlock();
+    dialog.current?.close();
+    opener.current?.focus({ preventScroll: true });
+  }
+
+  function controls() {
+    return images.length > 1 && <>
+      <button type="button" className={`${styles.imageButton} ${styles.previous}`} onClick={() => move(-1)} aria-label="Previous image"><ChevronLeft size={17} strokeWidth={1.45} /></button>
+      <button type="button" className={`${styles.imageButton} ${styles.next}`} onClick={() => move(1)} aria-label="Next image"><ChevronRight size={17} strokeWidth={1.45} /></button>
+    </>;
+  }
+
+  if (!images.length) return null;
   return (
-    <div>
-      <button
-        type="button"
-        className="group relative block w-full overflow-hidden rounded-lg bg-paper"
-        onClick={() => setLightboxOpen(true)}
-        aria-label="Open product image"
-      >
-        <img
-          src={activeImage}
-          alt={title}
-          className="aspect-square w-full object-cover transition duration-300 group-hover:scale-[1.02]"
-          loading="eager"
-          decoding="async"
-          sizes="(min-width: 1024px) 52vw, 100vw"
-        />
-        <span className="absolute bottom-3 right-3 rounded-full bg-white/90 px-3 py-1 text-xs font-bold text-ink">
-          {activeIndex + 1} / {cleanImages.length}
-        </span>
-      </button>
-
-      <div className="mt-3 flex gap-2 overflow-x-auto pb-2">
-        {cleanImages.map((image, index) => (
-          <button
-            type="button"
-            key={`${image}-${index}`}
-            onClick={() => setActiveIndex(index)}
-            className={`shrink-0 rounded-md border p-0.5 transition ${
-              index === activeIndex ? "border-gold" : "border-line hover:border-gold/60"
-            }`}
-            aria-label={`View product image ${index + 1}`}
-          >
-            <img
-              src={cleanThumbnails[index] || image}
-              alt={title}
-              className="h-16 w-16 rounded object-cover sm:h-20 sm:w-20"
-              loading="lazy"
-              decoding="async"
-              sizes="80px"
-            />
-          </button>
-        ))}
+    <section className={styles.gallery} aria-label="Product images" onKeyDown={onKey}>
+      <div className={styles.frame}>
+        <button type="button" className={styles.imageOpen} ref={opener} onClick={event => { if (!swiped.current || event.detail === 0) openViewer(); }}
+          onPointerDown={event => { if (event.pointerType === "mouse") swiped.current = false; }}
+          onTouchStart={onTouchStart} onTouchEnd={onTouchEnd} aria-label="View full-size image">
+          <img src={images[index]} alt={title} fetchPriority={index === 0 ? "high" : "auto"} />
+        </button>
+        {controls()}
+        <span className={styles.imageCount} aria-live="polite">{index + 1} / {images.length}</span>
       </div>
-
-      {lightboxOpen ? (
-        <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/80 p-4">
-          <button
-            type="button"
-            className="absolute right-4 top-4 rounded-full bg-white p-2 text-ink"
-            onClick={() => setLightboxOpen(false)}
-            aria-label="Close image preview"
-          >
-            <X size={20} />
-          </button>
-          <img
-            src={activeImage}
-            alt={title}
-            className="max-h-[90vh] max-w-full rounded-lg object-contain"
-          />
+      <dialog aria-label="Full-size product image" className={styles.viewer} ref={dialog}
+        onCancel={event => { event.preventDefault(); closeViewer(); }}>
+        <div className={styles.viewerStage} onTouchStart={onTouchStart} onTouchEnd={onTouchEnd}>
+          <div className={styles.viewerMedia}>
+            <img src={images[index]} alt={title} loading="lazy" />
+            <span className={styles.viewerCount} aria-live="polite">{index + 1} / {images.length}</span>
+          </div>
         </div>
-      ) : null}
-    </div>
+        <button className={`${styles.imageButton} ${styles.viewerClose}`} type="button" autoFocus onClick={closeViewer} aria-label="Close image viewer"><X size={20} strokeWidth={1.5} /></button>
+        {controls()}
+      </dialog>
+    </section>
   );
 }

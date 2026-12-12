@@ -1,20 +1,19 @@
 export const siteConfig = {
-  brandName: "LM Dkbrand",
+  brandName: "LINMUSE",
   description:
-    "Factory direct apparel, shoes, watches, and bags for retail and wholesale buyers, with orders starting from 1 piece.",
+    "Independent fashion and lifestyle showroom presenting clothing, shoes, bags, watches and accessories in one catalogue.",
   whatsappWholesale: "",
   whatsappRetail: "",
   whatsappAfterSales: "",
   telegramChannel: "",
   instagramUrl: "",
   facebookUrl: "",
-  email: "sales@lmdkbrand.com",
+  email: "support@linmuse.com",
   imageBaseUrl: "",
   nav: [
     { label: "Home", href: "/" },
     { label: "Catalog", href: "/catalog" },
     { label: "New Arrivals", href: "/new-arrivals" },
-    { label: "Shipping Proof", href: "/shipping-proof" },
     { label: "Retail & Wholesale Guide", href: "/wholesale-guide" },
     { label: "Contact", href: "/contact" },
   ],

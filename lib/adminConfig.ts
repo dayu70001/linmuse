@@ -20,7 +20,7 @@ export const imageSlots: ImageSlot[] = [
     label: "Homepage Main Image",
     section: "Homepage",
     fallback: "/images/mock/hero-collection.jpg",
-    altText: "Neutral fashion product composition for LM Dkbrand",
+    altText: "Neutral fashion product composition for LINMUSE",
     sortOrder: 1,
   },
   {
@@ -28,7 +28,7 @@ export const imageSlots: ImageSlot[] = [
     label: "Apparel Category Image",
     section: "Category Images",
     fallback: "/images/mock/category-apparel.jpg",
-    altText: "Neutral apparel selection for LM Dkbrand",
+    altText: "Neutral apparel selection for LINMUSE",
     sortOrder: 10,
   },
   {
@@ -193,7 +193,7 @@ export const settingSlots: SettingSlot[] = [
   { key: "telegram_channel", label: "Telegram channel", section: "Social", fallback: "" },
   { key: "instagram_url", label: "Instagram URL", section: "Social", fallback: "" },
   { key: "facebook_url", label: "Facebook URL", section: "Social", fallback: "" },
-  { key: "email", label: "Email", section: "Contact", fallback: "sales@lmdkbrand.com" },
+  { key: "email", label: "Email", section: "Contact", fallback: "" },
 ];
 
 export const groupedImageSlots = imageSlots.reduce<Record<string, ImageSlot[]>>((groups, slot) => {

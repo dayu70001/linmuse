@@ -25,7 +25,7 @@ export type CatalogCollectionConfig = {
 const configs = {
   "wholesale-t-shirts": {
     slug: "wholesale-t-shirts",
-    title: "Wholesale T-Shirts Collection | LM Dkbrand",
+    title: "Wholesale T-Shirts Collection | LINMUSE",
     description: "Browse wholesale T-shirts by product code, compare current styles, and confirm fabric, sizing, color, print, and quantity details before ordering.",
     h1: "Wholesale T-Shirts",
     eyebrow: "Apparel collection",
@@ -71,7 +71,7 @@ const configs = {
   },
   "wholesale-jackets-coats": {
     slug: "wholesale-jackets-coats",
-    title: "Wholesale Jackets & Coats Collection | LM Dkbrand",
+    title: "Wholesale Jackets & Coats Collection | LINMUSE",
     description: "Browse wholesale jackets and coats from two formal Apparel subcategories and confirm season, material, sizing, construction, and quantities by product code.",
     h1: "Wholesale Jackets & Coats",
     eyebrow: "Outerwear collection",
@@ -117,7 +117,7 @@ const configs = {
   },
   "wholesale-sneakers": {
     slug: "wholesale-sneakers",
-    title: "Wholesale Sneakers Collection | LM Dkbrand",
+    title: "Wholesale Sneakers Collection | LINMUSE",
     description: "Browse wholesale sneakers from the formal Sneakers subcategory and confirm size runs, materials, fit notes, colorways, and quantities by product code.",
     h1: "Wholesale Sneakers",
     eyebrow: "Shoes collection",
@@ -163,7 +163,7 @@ const configs = {
   },
   "wholesale-handbags": {
     slug: "wholesale-handbags",
-    title: "Wholesale Handbags Collection | LM Dkbrand",
+    title: "Wholesale Handbags Collection | LINMUSE",
     description: "Browse wholesale handbags by product code and confirm dimensions, materials, hardware, closures, internal structure, colors, and quantities before ordering.",
     h1: "Wholesale Handbags",
     eyebrow: "Bags collection",
@@ -209,7 +209,7 @@ const configs = {
   },
   "wholesale-tote-bags": {
     slug: "wholesale-tote-bags",
-    title: "Wholesale Tote Bags Collection | LM Dkbrand",
+    title: "Wholesale Tote Bags Collection | LINMUSE",
     description: "Browse wholesale tote bags and confirm capacity, dimensions, materials, handles, closures, internal features, colors, and quantities by product code.",
     h1: "Wholesale Tote Bags",
     eyebrow: "Bags collection",
@@ -255,7 +255,7 @@ const configs = {
   },
   "wholesale-crossbody-bags": {
     slug: "wholesale-crossbody-bags",
-    title: "Wholesale Crossbody Bags Collection | LM Dkbrand",
+    title: "Wholesale Crossbody Bags Collection | LINMUSE",
     description: "Browse wholesale crossbody bags and confirm dimensions, strap adjustment, materials, closures, compartments, colors, and quantities by product code.",
     h1: "Wholesale Crossbody Bags",
     eyebrow: "Bags collection",

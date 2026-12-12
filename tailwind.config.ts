@@ -15,6 +15,14 @@ const config: Config = {
         gold: "#C8A24A",
         paper: "#F8F6F1",
         line: "#E7E0D5",
+        // LINMUSE V2.1 palette
+        "lm-surface": "#FAF9F6",
+        "lm-bg": "#E7E3DB",
+        "lm-bg-alt": "#EFEAE3",
+        "lm-ink": "#242622",
+        "lm-muted": "#74746F",
+        "lm-accent": "#4C5545",
+        "lm-line": "#D2D5C9",
       },
       fontFamily: {
         serif: ["Georgia", "Times New Roman", "serif"],

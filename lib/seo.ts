@@ -1,5 +1,11 @@
 export const SITE_URL = "https://linmuse.com";
-export const SITE_NAME = "LM Dkbrand";
+export const SITE_NAME = "LINMUSE";
+
+// Stored SEO titles still carry the previous brand token; the public title is
+// normalised at render time so product data itself stays untouched.
+export function brandedTitle(value: string | null | undefined) {
+  return String(value || "").replace(/LM\s*Dkbrand/gi, SITE_NAME);
+}
 
 export function safeAbsoluteUrl(value: string | null | undefined) {
   const text = String(value || "").trim();

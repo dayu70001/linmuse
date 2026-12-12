@@ -46,6 +46,7 @@ export type CatalogProduct = {
   category: string;
   subcategory: string | null;
   brand?: string | null;
+  color?: string | null;
   model?: string | null;
   title_en: string;
   title_cn?: string | null;
@@ -77,6 +78,10 @@ export type CatalogFilters = {
   page?: number | string | null;
   pageSize?: number;
   onlyNew?: boolean;
+  categories?: string | null;
+  subcategories?: string | null;
+  brands?: string | null;
+  sort?: string | null;
 };
 
 export type CatalogActiveFilters = {
@@ -102,6 +107,7 @@ export type CatalogProductsResult = {
   totalPages: number;
   filters: CatalogActiveFilters;
   filterOptions: CatalogFilterOptions;
+  subcategoryGroups?: Record<string, string[]>;
 };
 
 export type CatalogCollectionResult = {

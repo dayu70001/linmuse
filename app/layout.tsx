@@ -1,28 +1,28 @@
 import type { Metadata } from "next";
-import type { ReactNode } from "react";
-import { Footer } from "@/components/Footer";
+import { Suspense, type ReactNode } from "react";
 import GoogleAnalytics from "@/components/GoogleAnalytics";
-import { Header } from "@/components/Header";
+import { CookieConsentManager } from "@/components/CookieConsent";
+import { SiteHeader } from "@/components/SiteHeader";
 import "./globals.css";
 
 export const metadata: Metadata = {
   metadataBase: new URL("https://linmuse.com"),
-  title: "LM Dkbrand | Factory Direct Retail & Wholesale",
+  title: "LINMUSE | Independent Fashion & Lifestyle Showroom",
   description:
-    "LM Dkbrand offers apparel, shoes, watches, and bags for retail and wholesale buyers, with factory-direct supply, orders from 1 piece, and fast delivery in 7-12 business days.",
+    "LINMUSE is an independent fashion and lifestyle showroom presenting clothing, footwear, bags, watches, and accessories in one visual catalogue.",
   openGraph: {
-    title: "LM Dkbrand | Factory Direct Retail & Wholesale",
+    title: "LINMUSE | Independent Fashion & Lifestyle Showroom",
     description:
-      "LM Dkbrand offers apparel, shoes, watches, and bags for retail and wholesale buyers, with factory-direct supply, orders from 1 piece, and fast delivery in 7-12 business days.",
+      "LINMUSE is an independent fashion and lifestyle showroom presenting clothing, footwear, bags, watches, and accessories in one visual catalogue.",
     url: "https://linmuse.com",
-    siteName: "LM Dkbrand",
+    siteName: "LINMUSE",
     type: "website",
   },
   twitter: {
     card: "summary_large_image",
-    title: "LM Dkbrand | Factory Direct Retail & Wholesale",
+    title: "LINMUSE | Independent Fashion & Lifestyle Showroom",
     description:
-      "LM Dkbrand offers apparel, shoes, watches, and bags for retail and wholesale buyers, with factory-direct supply, orders from 1 piece, and fast delivery in 7-12 business days.",
+      "LINMUSE is an independent fashion and lifestyle showroom presenting clothing, footwear, bags, watches, and accessories in one visual catalogue.",
   },
   verification: {
     google: "w_-bXnffBPh3XyPIfTHDXlpCamcQkG3Y4a_Ex1rP3jo",
@@ -35,12 +35,12 @@ export default function RootLayout({
   children: ReactNode;
 }>) {
   return (
-    <html lang="en">
+    <html lang="en" data-scroll-behavior="smooth">
       <body>
-        <GoogleAnalytics />
-        <Header />
+        <Suspense><GoogleAnalytics /></Suspense>
+        <SiteHeader />
         {children}
-        <Footer />
+        <CookieConsentManager />
       </body>
     </html>
   );

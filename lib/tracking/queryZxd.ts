@@ -83,7 +83,7 @@ export async function queryZxd(trackingNumber: string): Promise<TrackingSourceRe
       method: "POST",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-        "User-Agent": "LM-Dkbrand tracking lookup/1.0",
+        "User-Agent": "LINMUSE tracking lookup/1.0",
         Accept: "text/html,application/xhtml+xml,text/plain,*/*",
       },
       body,
