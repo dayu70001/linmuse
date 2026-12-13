@@ -428,8 +428,16 @@ export async function getCatalogProductsFromD1(filters: CatalogFilters = {}): Pr
     };
   }
   const normalized = normalizeActiveFilters(filters, initialOptions);
-  const scopedOptions = await fetchJson<D1FiltersResponse>(`/filters${queryString({category: normalized.category, subcategory: normalized.subcategory, categories: filters.categories, subcategories: filters.subcategories, search: filters.search})}`, { revalidate: REVALIDATE_FILTERS_SECONDS }).catch((): D1FiltersResponse => ({}));
-  initialOptions.brands = sortBrands(scopedOptions.brands || []);
+  const needsScopedBrands = Boolean(
+    normalized.subcategory ||
+    filters.categories ||
+    filters.subcategories ||
+    filters.search
+  );
+  if (needsScopedBrands) {
+    const scopedOptions = await fetchJson<D1FiltersResponse>(`/filters${queryString({category: normalized.category, subcategory: normalized.subcategory, categories: filters.categories, subcategories: filters.subcategories, search: filters.search})}`, { revalidate: REVALIDATE_FILTERS_SECONDS }).catch((): D1FiltersResponse => ({}));
+    initialOptions.brands = sortBrands(scopedOptions.brands || []);
+  }
   if (filters.onlyNew) {
     try {
       const result = await getLimitedNewArrivalsFromD1(1, 250, initialOptions, { ...normalized, search: "", brand: "", subcategory: "" });
@@ -584,8 +592,20 @@ export async function getCatalogProductBySlugFromD1(slugOrCode: string) {
   return mapD1Product(product);
 }
 
+export async function getHomeCategoryLatestFromD1(category: string | null, limit = 12): Promise<CatalogProduct[]> {
+  if (!isD1WorkerProductSource()) return [];
+  const safeLimit = Math.max(1, Math.min(25, limit));
+  const response = await fetchJson<D1CatalogResponse>(
+    `/latest${queryString({ category: category || "", page: 1, pageSize: safeLimit })}`,
+    { revalidate: REVALIDATE_LATEST_SECONDS },
+  );
+  return removeClearlyWrongProducts(
+    (response.products || []).map(mapD1Product).filter((p) => p.product_code && p.slug),
+  ).slice(0, safeLimit);
+}
+
 export async function getRelatedProductsFromD1(code: string) {
   if (!isD1WorkerProductSource()) return [];
-  const response = await fetchJson<D1CatalogResponse>(`/related${queryString({ code })}`, { revalidate: 300 });
+  const response = await fetchJson<D1CatalogResponse>(`/related${queryString({ code })}`, { revalidate: 1800 });
   return (response.products || []).map(mapD1Product);
 }

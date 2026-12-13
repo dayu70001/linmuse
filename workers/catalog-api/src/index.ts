@@ -201,6 +201,8 @@ const BAG_SUBCATEGORY_ORDER = [
 const CACHE_CATALOG = "public, max-age=600, s-maxage=600, stale-while-revalidate=1800";
 const CACHE_LATEST = "public, max-age=900, s-maxage=900, stale-while-revalidate=1800";
 const CACHE_PRODUCT = "public, max-age=1800, s-maxage=1800, stale-while-revalidate=3600";
+const CACHE_RELATED = "public, max-age=1800, s-maxage=1800, stale-while-revalidate=3600";
+const CACHE_COUNT = "public, max-age=600, s-maxage=600, stale-while-revalidate=1800";
 // Short negative cache so a flood of non-existent slugs (scrapers / stale links)
 // can't keep hammering D1 with full lookups.
 const CACHE_PRODUCT_404 = "public, max-age=60, s-maxage=60";
@@ -223,7 +225,8 @@ const ALLOWED_CACHE_PARAMS: Record<string, readonly string[]> = {
   catalog: ["category", "subcategory", "brand", "model", "search", "page", "pageSize", "categories", "subcategories", "brands", "sort"],
   latest: ["category", "page", "pageSize"],
   filters: ["category", "subcategory", "categories", "subcategories", "search"],
-  "sitemap-products": ["page", "pageSize"],
+  related: ["code"],
+  "sitemap-products": ["page", "pageSize", "meta"],
 };
 
 function json(value: unknown, status = 200) {
@@ -449,9 +452,14 @@ function addOptionalFilters(url: URL, query: QueryBuild, options: { includeSearc
     query.params.push(model);
   }
   if (options.includeSearch !== false && search) {
-    const like = `%${search.replace(/[%_]/g, " ")}%`;
-    query.where.push("(product_code LIKE ? OR title LIKE ? OR brand LIKE ? OR model LIKE ?)");
-    query.params.push(like, like, like, like);
+    if (/^LM-[A-Z]{2,5}-\d{3,6}$/i.test(search)) {
+      query.where.push("product_code = ?");
+      query.params.push(search.toUpperCase());
+    } else {
+      const like = `%${search.replace(/[%_]/g, " ")}%`;
+      query.where.push("(product_code LIKE ? OR title LIKE ? OR brand LIKE ? OR model LIKE ?)");
+      query.params.push(like, like, like, like);
+    }
   }
 }
 
@@ -466,18 +474,35 @@ function qualifyWhereForJoin(clause: string): string {
   return clause.replace(PRODUCTS_COLUMN_RE, "p.$1");
 }
 
-async function listProducts(env: Env, url: URL, options: { latest?: boolean } = {}) {
+async function getCachedCount(ctx: ExecutionCtx, env: Env, origin: string, where: string, params: unknown[]): Promise<number> {
+  const cache = (caches as CloudflareCacheStorage).default;
+  const sig = JSON.stringify([where, params]);
+  const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(sig));
+  const hash = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
+  const key = new Request(`${origin}/__internal/count/${hash}`, { method: "GET" });
+  const hit = await cache.match(key);
+  if (hit) {
+    const data = await hit.json().catch(() => null) as { total?: number } | null;
+    if (data && typeof data.total === "number") return data.total;
+  }
+  const totalRow = await env.DB
+    .prepare(`SELECT COUNT(*) AS total FROM products ${where}`)
+    .bind(...params)
+    .first<{ total: number }>();
+  const total = Number(totalRow?.total || 0);
+  const stored = jsonCached({ total }, CACHE_COUNT);
+  ctx.waitUntil(cache.put(key, stored.clone()));
+  return total;
+}
+
+async function listProducts(ctx: ExecutionCtx, env: Env, url: URL, options: { latest?: boolean } = {}) {
   const page = positiveInt(url.searchParams.get("page"), 1, 100000);
   const pageSize = positiveInt(url.searchParams.get("pageSize"), 25, 50);
   const query = baseWhere();
   addOptionalFilters(url, query, { includeSearch: !options.latest });
   const where = whereSql(query);
 
-  const totalRow = await env.DB
-    .prepare(`SELECT COUNT(*) AS total FROM products ${where}`)
-    .bind(...query.params)
-    .first<{ total: number }>();
-  const total = Number(totalRow?.total || 0);
+  const total = await getCachedCount(ctx, env, url.origin, where, query.params);
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const safePage = Math.min(page, totalPages);
   const safeOffset = (safePage - 1) * pageSize;
@@ -514,17 +539,68 @@ async function relatedProducts(env: Env, code: string) {
   const source = await env.DB.prepare(
     "SELECT category, subcategory, brand FROM products WHERE product_code = ? AND status = 'published' AND is_active = 1",
   ).bind(code).first<{ category: string; subcategory: string | null; brand: string | null }>();
-  if (!source) return json({ products: [] });
+  if (!source) return jsonCached({ products: [] }, CACHE_PRODUCT_404);
 
-  const { category, subcategory, brand } = source;
-  const result = await env.DB.prepare(
+  const category = clean(source.category, 120);
+  const subcategory = clean(source.subcategory, 120);
+  const brand = clean(source.brand, 120);
+  const picked: string[] = [];
+  const seen = new Set<string>([code]);
+
+  const appendRows = (rows?: Array<{ product_code?: string }>) => {
+    for (const row of rows || []) {
+      const pc = row.product_code;
+      if (pc && !seen.has(pc) && picked.length < 6) {
+        seen.add(pc);
+        picked.push(pc);
+      }
+    }
+  };
+
+  // Tier 1: same category + subcategory + brand (uses covering index idx_products_visible_cat_sub_brand_date_sort)
+  if (subcategory && brand) {
+    const t1 = await env.DB.prepare(
+      `SELECT product_code FROM products
+       WHERE status = 'published' AND is_active = 1 AND category = ? AND subcategory = ? AND brand = ? AND product_code <> ?
+       ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC LIMIT 6`,
+    ).bind(category, subcategory, brand, code).all<{ product_code: string }>();
+    appendRows(t1.results);
+  }
+
+  // Tier 2: same category + subcategory (uses covering index idx_products_visible_cat_sub_date_sort)
+  if (picked.length < 6 && subcategory) {
+    const exclude = [code, ...picked];
+    const t2 = await env.DB.prepare(
+      `SELECT product_code FROM products
+       WHERE status = 'published' AND is_active = 1 AND category = ? AND subcategory = ? AND product_code NOT IN (${exclude.map(() => "?").join(", ")})
+       ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC LIMIT ?`,
+    ).bind(category, subcategory, ...exclude, 6 - picked.length).all<{ product_code: string }>();
+    appendRows(t2.results);
+  }
+
+  // Tier 3: same category fallback (uses covering index idx_products_visible_cat_date_sort)
+  if (picked.length < 6) {
+    const exclude = [code, ...picked];
+    const t3 = await env.DB.prepare(
+      `SELECT product_code FROM products
+       WHERE status = 'published' AND is_active = 1 AND category = ? AND product_code NOT IN (${exclude.map(() => "?").join(", ")})
+       ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC LIMIT ?`,
+    ).bind(category, ...exclude, 6 - picked.length).all<{ product_code: string }>();
+    appendRows(t3.results);
+  }
+
+  if (!picked.length) return jsonCached({ products: [] }, CACHE_RELATED);
+
+  // Deferred SEO JOIN: fetch full light fields + seo_display_title ONLY for the final <= 6 products.
+  const detailRows = await env.DB.prepare(
     `SELECT ${LIGHT_QUALIFIED}, seo.display_title AS seo_display_title
      FROM products p LEFT JOIN product_seo_content seo ON seo.product_code = p.product_code
-     WHERE p.status = 'published' AND p.is_active = 1 AND p.category = ? AND p.product_code <> ?
-     ORDER BY CASE WHEN p.subcategory = ? AND p.brand = ? THEN 0 WHEN p.subcategory = ? THEN 1 ELSE 2 END,
-       COALESCE(NULLIF(p.imported_at, ''), p.created_at) DESC, p.product_code DESC LIMIT 6`,
-  ).bind(category, code, subcategory?.trim() || null, brand?.trim() || null, subcategory?.trim() || null).all();
-  return json({ products: result.results || [] });
+     WHERE p.product_code IN (${picked.map(() => "?").join(", ")})`,
+  ).bind(...picked).all<{ product_code: string }>();
+
+  const byCode = new Map((detailRows.results || []).map((row) => [row.product_code, row]));
+  const ordered = picked.map((pc) => byCode.get(pc)).filter(Boolean);
+  return jsonCached({ products: ordered }, CACHE_RELATED);
 }
 
 async function selectionProducts(db: D1Database, codes: string[]) {
@@ -738,8 +814,18 @@ function sitemapLastModified(row: SitemapProductRow) {
 }
 
 async function sitemapProducts(env: Env, url: URL) {
-  const page = positiveInt(url.searchParams.get("page"), 1, 100000);
   const pageSize = positiveInt(url.searchParams.get("pageSize"), 1000, 1000);
+  if (url.searchParams.get("meta") === "1") {
+    const totalRow = await env.DB
+      .prepare("SELECT COUNT(*) AS total FROM products WHERE status = ? AND is_active = ?")
+      .bind("published", 1)
+      .first<{ total: number }>();
+    const total = Number(totalRow?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    return jsonCached({ total, pageSize, totalPages }, CACHE_SITEMAP_PRODUCTS);
+  }
+
+  const page = positiveInt(url.searchParams.get("page"), 1, 100000);
   const offset = (page - 1) * pageSize;
   const rows = await env.DB
     .prepare(
@@ -890,9 +976,8 @@ async function filters(env: Env, url: URL) {
     .bind("published", 1)
     .all<{ value: string; count: number }>();
   const categories = (categoriesRows.results || []).map((row) => ({ value: row.value, count: row.count }));
-  const [subcategories, , models] = await Promise.all([
+  const [subcategories, models] = await Promise.all([
     distinctValues(env, "subcategory", category),
-    distinctValues(env, "brand", category),
     distinctValues(env, "model", category),
   ]);
   const brandQuery = baseWhere();
@@ -953,7 +1038,16 @@ const catalogApiWorker = {
     }
 
     try {
-      if (pathname === "/related") return await relatedProducts(env, clean(url.searchParams.get("code"), 160));
+      if (pathname === "/related") {
+        const code = clean(url.searchParams.get("code"), 160);
+        if (!code) return json({ products: [] });
+        return serveCached(ctx, {
+          endpoint: "related",
+          key: normalizedCacheKey(request, "related"),
+          okCacheControl: CACHE_RELATED,
+          produce: () => relatedProducts(env, code),
+        });
+      }
 
       if (pathname === "/selection-products") {
         const raw = url.searchParams.getAll("code");
@@ -972,7 +1066,7 @@ const catalogApiWorker = {
           key: normalizedCacheKey(request, "catalog"),
           okCacheControl: CACHE_CATALOG,
           extraHeaders: { "x-linmuse-page": String(page), "x-linmuse-limit": String(pageSize) },
-          produce: () => listProducts(env, url),
+          produce: () => listProducts(ctx, env, url),
         });
       }
 
@@ -984,7 +1078,7 @@ const catalogApiWorker = {
           key: normalizedCacheKey(request, "latest"),
           okCacheControl: CACHE_LATEST,
           extraHeaders: { "x-linmuse-page": String(page), "x-linmuse-limit": String(pageSize) },
-          produce: () => listProducts(env, url, { latest: true }),
+          produce: () => listProducts(ctx, env, url, { latest: true }),
         });
       }
 

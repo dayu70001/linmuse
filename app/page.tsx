@@ -6,6 +6,7 @@ import { HomeNewArrivals } from "@/components/home/HomeNewArrivals";
 import { HomeSearchForm } from "@/components/home/HomeSearchForm";
 import styles from "@/components/home/Home.module.css";
 import { getCatalogProducts, type CatalogProduct } from "@/lib/products";
+import { getHomeCategoryLatestFromD1, isD1WorkerProductSource } from "@/lib/productsD1Api";
 
 export const metadata: Metadata = {
   title: "LINMUSE — Independent Fashion & Lifestyle Showroom",
@@ -43,54 +44,52 @@ function isValid(p: CatalogProduct): boolean {
   return Boolean(p.product_code && p.slug && (p.title_en || p.product_code) && p.main_thumbnail_url);
 }
 
-async function getNewArrivals(): Promise<CatalogProduct[]> {
-  try {
-    const r = await getCatalogProducts({ page: 1, pageSize: 12, onlyNew: true });
-    return r.products.filter(isValid).slice(0, 12);
-  } catch { return []; }
-}
+async function getHomeCatalogData(): Promise<{
+  newArrivalsAll: CatalogProduct[];
+  newArrivalsByCategory: Record<string, CatalogProduct[]>;
+  featured: CatalogProduct[];
+}> {
+  const cats = ["Apparel", "Shoes", "Bags", "Watches", "Accessories"] as const;
+  const fetchBucket = async (cat: string | null): Promise<CatalogProduct[]> => {
+    try {
+      const rows = isD1WorkerProductSource()
+        ? await getHomeCategoryLatestFromD1(cat, 12)
+        : (await getCatalogProducts({ category: cat || undefined, page: 1, pageSize: 12, onlyNew: true })).products;
+      return rows.filter(isValid).slice(0, 12);
+    } catch {
+      return [];
+    }
+  };
 
-async function getNewArrivalsByCategory(): Promise<Record<string, CatalogProduct[]>> {
-  const cats = ["Apparel", "Shoes", "Bags", "Watches", "Accessories"];
-  const results = await Promise.all(
-    cats.map(async (cat) => {
-      try {
-        const r = await getCatalogProducts({ category: cat, page: 1, pageSize: 12, onlyNew: true });
-        return [cat === "Apparel" ? "Clothing" : cat, r.products.filter(isValid).slice(0, 12)] as [string, CatalogProduct[]];
-      } catch { return [cat, []] as [string, CatalogProduct[]]; }
-    })
-  );
-  return Object.fromEntries(results);
-}
+  // Single pass: 1 global /latest + 5 per-category /latest (6 lightweight calls total, 0 /filters calls).
+  // Reuses the 5 category buckets to build Featured Products instead of issuing 5 duplicate /catalog queries.
+  const [newArrivalsAll, ...categoryBuckets] = await Promise.all([
+    fetchBucket(null),
+    ...cats.map((cat) => fetchBucket(cat)),
+  ]);
 
-async function getFeatured(): Promise<CatalogProduct[]> {
-  const cats = ["Bags", "Shoes", "Apparel", "Watches", "Accessories"];
-  const perCat = await Promise.all(
-    cats.map(async (cat) => {
-      try {
-        const r = await getCatalogProducts({ category: cat, page: 1, pageSize: 6 });
-        return r.products.filter(isValid);
-      } catch { return []; }
-    })
+  const bucketByCat = new Map<string, CatalogProduct[]>(cats.map((cat, idx) => [cat, categoryBuckets[idx] || []]));
+  const newArrivalsByCategory: Record<string, CatalogProduct[]> = Object.fromEntries(
+    cats.map((cat) => [cat === "Apparel" ? "Clothing" : cat, bucketByCat.get(cat) || []]),
   );
-  // Interleave the existing category results, taking up to six items total.
-  const result: CatalogProduct[] = [];
+
+  // Interleave Bags, Shoes, Apparel, Watches, Accessories (up to 2 per category, 6 total).
+  const featuredOrder = ["Bags", "Shoes", "Apparel", "Watches", "Accessories"];
+  const featured: CatalogProduct[] = [];
   const maxPerCat = 2;
-  for (let i = 0; i < maxPerCat && result.length < 6; i++) {
-    for (const bucket of perCat) {
-      if (result.length >= 6) break;
-      if (bucket[i]) result.push(bucket[i]);
+  for (let i = 0; i < maxPerCat && featured.length < 6; i++) {
+    for (const cat of featuredOrder) {
+      if (featured.length >= 6) break;
+      const item = (bucketByCat.get(cat) || [])[i];
+      if (item) featured.push(item);
     }
   }
-  return result;
+
+  return { newArrivalsAll, newArrivalsByCategory, featured };
 }
 
 export default async function Home() {
-  const [newArrivalsAll, newArrivalsByCategory, featured] = await Promise.all([
-    getNewArrivals(),
-    getNewArrivalsByCategory(),
-    getFeatured(),
-  ]);
+  const { newArrivalsAll, newArrivalsByCategory, featured } = await getHomeCatalogData();
 
   return (
     <div className={styles.home}>

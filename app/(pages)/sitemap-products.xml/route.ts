@@ -1,7 +1,7 @@
 const SITE_URL = "https://linmuse.com";
 const DEFAULT_API_BASE = "https://linmuse-catalog-api-staging.linmusedkbrand2026.workers.dev";
 const PRODUCT_SITEMAP_PAGE_SIZE = 1000;
-const PRODUCT_SITEMAP_PAGE_COUNT = 6;
+const FALLBACK_PRODUCT_SITEMAP_PAGE_COUNT = 8;
 // Sitemaps barely change; cache them hard at the Vercel edge (6h) so repeated
 // Googlebot crawls don't re-run this route. The underlying worker
 // /sitemap-products call is itself edge-cached, so D1 is not touched either way.
@@ -70,6 +70,32 @@ function positivePage(value: string | null) {
   return Math.floor(parsed);
 }
 
+type SitemapMetaResponse = {
+  total?: number;
+  pageSize?: number;
+  totalPages?: number;
+};
+
+async function fetchProductSitemapPageCount(): Promise<number> {
+  const serviceToken = process.env.PRODUCT_API_TOKEN?.trim();
+  if (!serviceToken) {
+    throw new Error("Missing required server environment variable: PRODUCT_API_TOKEN");
+  }
+  const url = `${productApiBase()}/sitemap-products?meta=1&pageSize=${PRODUCT_SITEMAP_PAGE_SIZE}`;
+  const response = await fetch(url, {
+    headers: {
+      accept: "application/json",
+      "x-linmuse-service-token": serviceToken,
+    },
+    next: { revalidate: SITEMAP_REVALIDATE_SECONDS },
+  });
+  if (!response.ok) return FALLBACK_PRODUCT_SITEMAP_PAGE_COUNT;
+  const data = (await response.json()) as SitemapMetaResponse;
+  const pages = Number(data.totalPages || 0);
+  if (Number.isFinite(pages) && pages >= 1) return Math.min(Math.floor(pages), 500);
+  return FALLBACK_PRODUCT_SITEMAP_PAGE_COUNT;
+}
+
 async function fetchProductSitemapPage(page: number) {
   const serviceToken = process.env.PRODUCT_API_TOKEN?.trim();
   if (!serviceToken) {
@@ -122,8 +148,9 @@ export async function GET(request: Request) {
 
   try {
     if (!pageParam) {
+      const pageCount = await fetchProductSitemapPageCount();
       const pages = Array.from(
-        { length: PRODUCT_SITEMAP_PAGE_COUNT },
+        { length: pageCount },
         (_, index) => index + 1,
       );
       return xmlResponse(sitemapIndexXml(pages));
