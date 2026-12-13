@@ -65,7 +65,7 @@ export default function HomeMobileMenu({
           className={styles.mobileNav}
         >
           {NAV_LINKS.map((item) => (
-            <Link key={item.label} href={item.href} onClick={onClose}>
+            <Link key={item.label} href={item.href} prefetch={false} onClick={onClose}>
               {item.label}
             </Link>
           ))}

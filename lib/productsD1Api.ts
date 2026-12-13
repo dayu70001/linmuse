@@ -1,3 +1,4 @@
+import { cleanProductDescription } from "@/lib/cleanProductDescription";
 import {
   ALL_CATEGORY,
   HOME_FEATURED_CATEGORIES,
@@ -285,7 +286,7 @@ function mapD1Product(row: D1ListProduct | D1DetailProduct): CatalogProduct {
     model: clean(row.model) || null,
     title_en: clean(row.title || row.product_code || "Selected Product"),
     title_cn: null,
-    description_en: clean((row as D1DetailProduct).description) || null,
+    description_en: cleanProductDescription(clean((row as D1DetailProduct).description)),
     sizes_display: null,
     colors_display: null,
     moq: null,

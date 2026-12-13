@@ -1,7 +1,8 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Copy, Link2, Share2, X } from "lucide-react";
+import { lockBodyScroll } from "@/lib/scrollLock";
 import { SHARE_LIMIT } from "@/lib/selectionContract";
 import styles from "./Selection.module.css";
 
@@ -16,6 +17,15 @@ export function ShareSelection({ codes }: { codes: string[] }) {
   const trigger = useRef<HTMLButtonElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const creating = useRef(false);
+  const releaseScroll = useRef<(() => void) | null>(null);
+
+  function releaseLock() {
+    if (!releaseScroll.current) return;
+    releaseScroll.current();
+    releaseScroll.current = null;
+  }
+
+  useEffect(() => () => releaseLock(), []);
 
   async function create() {
     if (creating.current) return;
@@ -23,7 +33,11 @@ export function ShareSelection({ codes }: { codes: string[] }) {
     setFeedback("");
     setCopied(false);
     setUrl("");
-    if (!dialog.current?.open) dialog.current?.showModal();
+    if (!dialog.current?.open) {
+      releaseScroll.current = lockBodyScroll();
+      dialog.current?.showModal();
+      dialog.current?.focus({ preventScroll: true });
+    }
     if (codes.length > SHARE_LIMIT) {
       setError(`Share up to ${SHARE_LIMIT} products at a time. Remove some products and try again.`);
       return;
@@ -58,12 +72,16 @@ export function ShareSelection({ codes }: { codes: string[] }) {
     </button>
     <dialog
       ref={dialog}
+      tabIndex={-1}
       className={styles.shareDialog}
       aria-labelledby="share-selection-title"
       onClick={event => {
         if (event.target === dialog.current) dialog.current.close();
       }}
-      onClose={() => trigger.current?.focus({ preventScroll: true })}
+      onClose={() => {
+        releaseLock();
+        trigger.current?.focus({ preventScroll: true });
+      }}
     >
       <div className={styles.dialogHeader}>
         <h2 id="share-selection-title">Share Selection</h2>

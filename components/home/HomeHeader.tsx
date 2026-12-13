@@ -107,6 +107,7 @@ export function HomeHeader() {
             <Link
               key={item.href}
               href={item.href}
+              prefetch={false}
               className="font-medium underline-offset-4 hover:underline"
             >
               {item.label}

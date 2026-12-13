@@ -2,24 +2,26 @@
 
 import { ChevronLeft, ChevronRight, X } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent, type TouchEvent } from "react";
+import { lockBodyScroll } from "@/lib/scrollLock";
 import styles from "./ProductDetail.module.css";
 
 export function ProductImageGallery({ images, title }: { images: string[]; title: string }) {
   const [index, setIndex] = useState(0);
   const dialog = useRef<HTMLDialogElement>(null);
+  const stage = useRef<HTMLDivElement>(null);
   const opener = useRef<HTMLButtonElement>(null);
   const touch = useRef<{ x: number; y: number } | null>(null);
   const swiped = useRef(false);
-  const overflow = useRef<string | null>(null);
+  const releaseScrollLock = useRef<(() => void) | null>(null);
 
   function unlock() {
-    if (overflow.current === null) return;
-    document.body.style.overflow = overflow.current;
-    overflow.current = null;
+    if (!releaseScrollLock.current) return;
+    releaseScrollLock.current();
+    releaseScrollLock.current = null;
   }
 
   useEffect(() => () => {
-    if (overflow.current !== null) document.body.style.overflow = overflow.current;
+    unlock();
   }, []);
 
   function move(direction: number) {
@@ -53,14 +55,15 @@ export function ProductImageGallery({ images, title }: { images: string[]; title
 
   function openViewer() {
     if (!dialog.current || dialog.current.open) return;
+    releaseScrollLock.current = lockBodyScroll();
     dialog.current.showModal();
-    overflow.current = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
+    // Focus the dialog container instead of the X button so iOS Safari never draws a focus box around X.
+    dialog.current.focus({ preventScroll: true });
   }
 
   function closeViewer() {
-    unlock();
     dialog.current?.close();
+    unlock();
     opener.current?.focus({ preventScroll: true });
   }
 
@@ -83,16 +86,27 @@ export function ProductImageGallery({ images, title }: { images: string[]; title
         {controls()}
         <span className={styles.imageCount} aria-live="polite">{index + 1} / {images.length}</span>
       </div>
-      <dialog aria-label="Full-size product image" className={styles.viewer} ref={dialog}
-        onCancel={event => { event.preventDefault(); closeViewer(); }}>
-        <div className={styles.viewerStage} onTouchStart={onTouchStart} onTouchEnd={onTouchEnd}>
+      <dialog
+        aria-label="Full-size product image"
+        className={styles.viewer}
+        ref={dialog}
+        tabIndex={-1}
+        onClick={event => {
+          if (event.target === dialog.current || event.target === stage.current) closeViewer();
+        }}
+        onCancel={event => { event.preventDefault(); closeViewer(); }}
+        onClose={() => unlock()}
+      >
+        <div className={styles.viewerStage} ref={stage} onTouchStart={onTouchStart} onTouchEnd={onTouchEnd}>
           <div className={styles.viewerMedia}>
-            <img src={images[index]} alt={title} loading="lazy" />
+            <div className={styles.viewerImageBox}>
+              <img src={images[index]} alt={title} />
+              {controls()}
+            </div>
             <span className={styles.viewerCount} aria-live="polite">{index + 1} / {images.length}</span>
           </div>
         </div>
-        <button className={`${styles.imageButton} ${styles.viewerClose}`} type="button" autoFocus onClick={closeViewer} aria-label="Close image viewer"><X size={20} strokeWidth={1.5} /></button>
-        {controls()}
+        <button className={`${styles.imageButton} ${styles.viewerClose}`} type="button" onClick={closeViewer} aria-label="Close image viewer"><X size={20} strokeWidth={1.5} /></button>
       </dialog>
     </section>
   );

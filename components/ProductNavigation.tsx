@@ -35,7 +35,7 @@ export function SelectionPageLink(props: Omit<ComponentProps<typeof Link>, "href
 
 export function ContinueExploring({ className }: { className: string }) {
   const href = useSyncExternalStore(noopSubscribe, readSelectionSourceSnapshot, () => "/catalog");
-  return <Link href={href} className={className}><ArrowLeft size={15} strokeWidth={1.5} aria-hidden="true" /><span>Continue Exploring</span></Link>;
+  return <Link href={href} prefetch={false} className={className}><ArrowLeft size={15} strokeWidth={1.5} aria-hidden="true" /><span>Continue Exploring</span></Link>;
 }
 
 function sourceHref(value: string | null) {
@@ -52,7 +52,7 @@ export function ProductLink({ href, source, children, className }: {
   const from = sourceHref(source || null);
   return (
     <Link className={className} href={from ? `${href}?${new URLSearchParams({ from })}` : href}
-      prefetch={from?.startsWith("/selection/s/") ? false : undefined}
+      prefetch={false}
       onNavigate={() => {
         if (!from) return;
         try { sessionStorage.setItem(returnStorageKey, JSON.stringify({ from, top: window.scrollY })); } catch {}
@@ -66,7 +66,7 @@ function ProductBackLinkInner({ className }: { className: string }) {
   const from = sourceHref(useSearchParams().get("from"));
   const label = from === "/my-selection" ? "My Selection" : from?.startsWith("/selection/s/") ? "Shared Selection" : "Catalogue";
   return (
-    <Link href={from || "/catalog"} className={className} onNavigate={() => {
+    <Link href={from || "/catalog"} prefetch={false} className={className} onNavigate={() => {
       if (!from) return;
       try {
         const position = JSON.parse(sessionStorage.getItem(returnStorageKey) || "null");
@@ -80,7 +80,7 @@ function ProductBackLinkInner({ className }: { className: string }) {
 
 export function ProductBackLink({ className }: { className: string }) {
   return (
-    <Suspense fallback={<Link href="/catalog" className={className}><ArrowLeft size={15} strokeWidth={1.5} aria-hidden="true" /><span>Back to Catalogue</span></Link>}>
+    <Suspense fallback={<Link href="/catalog" prefetch={false} className={className}><ArrowLeft size={15} strokeWidth={1.5} aria-hidden="true" /><span>Back to Catalogue</span></Link>}>
       <ProductBackLinkInner className={className} />
     </Suspense>
   );

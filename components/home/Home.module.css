@@ -167,7 +167,7 @@
   border-radius: 3px;
   background: var(--soft);
   color: var(--muted);
-  font-size: 14px;
+  font-size: 16px;
 }
 
 .searchForm:focus-within { border-color: var(--muted); }
@@ -382,6 +382,7 @@
 
 @media (min-width: 768px) {
   .home { --gutter: 24px; --section-gap: 36px; --column-gap: 16px; --row-gap: 22px; }
+  .searchForm { font-size: 14px; }
   .header { --gutter: 24px; }
   .footer { --gutter: 24px; }
   .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 16px; }

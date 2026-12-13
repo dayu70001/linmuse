@@ -110,7 +110,7 @@ export default async function Home() {
           <div className={`${styles.shell} ${styles.heroCopy}`}>
             <h1 id="home-hero-title">Discover the Collections</h1>
             <p>Your fashion &amp; lifestyle showroom.</p>
-            <Link href="/catalog" className={styles.heroLink}>Explore Catalogue</Link>
+            <Link href="/catalog" prefetch={false} className={styles.heroLink}>Explore Catalogue</Link>
           </div>
         </section>
 
@@ -136,7 +136,7 @@ export default async function Home() {
                 );
                 return (
                   <li key={cat.name}>
-                    {cat.href ? <Link href={cat.href} className={styles.categoryLink}>{cover}</Link> : cover}
+                    {cat.href ? <Link href={cat.href} prefetch={false} className={styles.categoryLink}>{cover}</Link> : cover}
                   </li>
                 );
               })}
@@ -161,7 +161,7 @@ export default async function Home() {
 
         <section className={styles.compactSection} aria-label="Full catalogue">
           <div className={`${styles.shell} ${styles.catalogue}`}>
-            <Link href="/catalog" className={styles.textLink}>Explore the Full Catalogue →</Link>
+            <Link href="/catalog" prefetch={false} className={styles.textLink}>Explore the Full Catalogue →</Link>
           </div>
         </section>
       </main>

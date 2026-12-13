@@ -8,6 +8,7 @@ import { SelectionTrigger } from "@/components/SelectionControls";
 import { HomeProductCard } from "@/components/home/HomeProductCard";
 import styles from "@/components/ProductDetail.module.css";
 import home from "@/components/home/Home.module.css";
+import { cleanProductDescription } from "@/lib/cleanProductDescription";
 import { getCatalogProductBySlug } from "@/lib/products";
 import { isVisibleTaxonomyValue } from "@/lib/catalogTaxonomy";
 import { getRelatedProductsFromD1 } from "@/lib/productsD1Api";
@@ -33,8 +34,12 @@ function productTitle(product: CatalogProduct) {
 
 function productDescription(product: CatalogProduct) {
   const seo = product.seo_content;
+  const candidate =
+    cleanProductDescription(seo?.seo_description) ||
+    cleanProductDescription(seo?.product_overview) ||
+    cleanProductDescription(product.description_en);
   return safeSeoText(
-    seo?.seo_description || seo?.product_overview || product.description_en,
+    candidate,
     productDescriptionFallback,
   ).slice(0, 300);
 }

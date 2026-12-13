@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { Check, ChevronDown, Search, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { lockBodyScroll } from "@/lib/scrollLock";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { HomeProductCard } from "@/components/home/HomeProductCard";
 import { RestoreProductReturn } from "./ProductNavigation";
@@ -141,14 +142,13 @@ export function CatalogGrid({
 
   useEffect(() => {
     if (!panel) return;
-    const previous = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
+    const release = lockBodyScroll();
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") setPanel(null);
     };
     document.addEventListener("keydown", key);
     return () => {
-      document.body.style.overflow = previous;
+      release();
       document.removeEventListener("keydown", key);
     };
   }, [panel]);
@@ -402,12 +402,12 @@ export function CatalogGrid({
 
       {catalog.totalPages > 1 && (
         <nav className={styles.pagination} aria-label="Pagination">
-          {catalog.page > 1 && <Link href={href({ page: catalog.page - 1 })}>Previous</Link>}
+          {catalog.page > 1 && <Link href={href({ page: catalog.page - 1 })} prefetch={false}>Previous</Link>}
           <span>
             Page {catalog.page} of {catalog.totalPages}
           </span>
           {catalog.page < catalog.totalPages && (
-            <Link href={href({ page: catalog.page + 1 })}>Next</Link>
+            <Link href={href({ page: catalog.page + 1 })} prefetch={false}>Next</Link>
           )}
           <form
             onSubmit={(e) => {

@@ -24,7 +24,7 @@ export function HomeNewArrivals({ all, byCategory }: Props) {
       <div className={styles.shell}>
         <div className={styles.headingRow}>
           <h2 id="home-arrivals-title" className={styles.heading}>New Arrivals</h2>
-          <Link href="/new-arrivals" className={styles.textLink}>View All</Link>
+          <Link href="/new-arrivals" prefetch={false} className={styles.textLink}>View All</Link>
         </div>
 
         <div className={styles.tabs} role="group" aria-label="New Arrivals categories">

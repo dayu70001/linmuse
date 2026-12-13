@@ -33,7 +33,7 @@ export function HomeFooter() {
           <h2 className={styles.footerHeading}>Explore</h2>
           <ul>
             {exploreLinks.map(({ label, href }) => (
-              <li key={href}><Link href={href}>{label}</Link></li>
+              <li key={href}><Link href={href} prefetch={false}>{label}</Link></li>
             ))}
             <li><SelectionPageLink>My Selection</SelectionPageLink></li>
           </ul>

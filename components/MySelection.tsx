@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { lockBodyScroll } from "@/lib/scrollLock";
 import { clearSelection, removeSelection, useSelection } from "@/lib/useSelection";
 import { PRODUCT_LOOKUP_LIMIT, type SelectionProduct } from "@/lib/selectionContract";
 import { ContinueExploring, ProductLink, RestoreProductReturn } from "./ProductNavigation";
@@ -18,6 +19,15 @@ export function MySelection() {
   const current = useRef(products);
   const clearDialog = useRef<HTMLDialogElement>(null);
   const clearTrigger = useRef<HTMLButtonElement>(null);
+  const releaseClearLock = useRef<(() => void) | null>(null);
+
+  function releaseClearScroll() {
+    if (!releaseClearLock.current) return;
+    releaseClearLock.current();
+    releaseClearLock.current = null;
+  }
+
+  useEffect(() => () => releaseClearScroll(), []);
 
   useEffect(() => {
     const missing = entries.map(entry => entry.code).filter(code => !(code in current.current));
@@ -63,7 +73,10 @@ export function MySelection() {
                 ref={clearTrigger}
                 className={styles.textAction}
                 type="button"
-                onClick={() => clearDialog.current?.showModal()}
+                onClick={() => {
+                  releaseClearLock.current = lockBodyScroll();
+                  clearDialog.current?.showModal();
+                }}
               >
                 Clear all
               </button>
@@ -141,7 +154,10 @@ export function MySelection() {
       onClick={event => {
         if (event.target === clearDialog.current) clearDialog.current.close();
       }}
-      onClose={() => clearTrigger.current?.focus({ preventScroll: true })}
+      onClose={() => {
+        releaseClearScroll();
+        clearTrigger.current?.focus({ preventScroll: true });
+      }}
     >
       <div className={styles.dialogHeader}>
         <h2 id="clear-selection-title">Clear Selection</h2>

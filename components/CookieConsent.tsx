@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useRef } from "react";
 import { X } from "lucide-react";
+import { lockBodyScroll } from "@/lib/scrollLock";
 import {
   closeCookieSettings,
   openCookieSettings,
@@ -32,9 +33,14 @@ export function CookieConsentManager() {
   useEffect(() => {
     const dlg = dialogRef.current;
     if (!dlg) return;
-    if (isSettingsOpen && !dlg.open) {
-      dlg.showModal();
-    } else if (!isSettingsOpen && dlg.open) {
+    if (isSettingsOpen) {
+      const release = lockBodyScroll();
+      if (!dlg.open) dlg.showModal();
+      return () => {
+        if (dlg.open) dlg.close();
+        release();
+      };
+    } else if (dlg.open) {
       dlg.close();
     }
   }, [isSettingsOpen]);

@@ -383,6 +383,11 @@
   padding: 26px;
 }
 
+.shareDialog:focus,
+.confirmDialog:focus {
+  outline: none;
+}
+
 .shareDialog::backdrop,
 .confirmDialog::backdrop {
   background: rgb(37 38 35 / 26%);
@@ -410,6 +415,13 @@
   margin: -10px -10px -10px 0;
   color: var(--muted);
   cursor: pointer;
+  outline: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.dialogClose:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: -4px;
 }
 
 .dialogClose:hover {
@@ -443,11 +455,17 @@
   border: 0;
   outline: 0;
   color: var(--ink);
-  font-size: 13.5px;
+  font-size: 16px;
   line-height: 1.4;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+@media (min-width: 768px) {
+  .shareLinkBox input {
+    font-size: 13.5px;
+  }
 }
 
 .dialogActions {
