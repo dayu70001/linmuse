@@ -211,6 +211,10 @@ const BAG_SUBCATEGORY_ORDER = [
 // Cloudflare Cache API honors when we cache.put() the response. Every hot GET
 // endpoint is now backed by the edge Cache API (see serveCached) so a repeat
 // request for the same normalized key never reaches D1.
+// Bump this version whenever D1 taxonomy schema or filter response shape changes
+// so stale Cloudflare Edge Cache entries from prior versions are never served.
+const CACHE_SCHEMA_VERSION = "v311";
+
 const CACHE_CATALOG = "public, max-age=600, s-maxage=600, stale-while-revalidate=1800";
 const CACHE_LATEST = "public, max-age=900, s-maxage=900, stale-while-revalidate=1800";
 const CACHE_PRODUCT = "public, max-age=1800, s-maxage=1800, stale-while-revalidate=3600";
@@ -286,6 +290,7 @@ function normalizedCacheKey(request: Request, endpoint: string, pathOverride?: s
   }
   pairs.sort((a, b) => a[0].localeCompare(b[0]));
   for (const [name, value] of pairs) key.searchParams.set(name, value);
+  key.searchParams.set("_cv", CACHE_SCHEMA_VERSION);
   return new Request(key.toString(), { method: "GET" });
 }
 
@@ -315,8 +320,10 @@ async function serveCached(ctx: ExecutionCtx, opts: ServeCachedOptions): Promise
   }
 
   const fresh = await opts.produce();
+  const freshCacheControl = fresh.headers.get("cache-control") || "";
   let storeCacheControl: string | undefined;
-  if (fresh.status === 200) storeCacheControl = opts.okCacheControl;
+  if (freshCacheControl.includes("no-store")) storeCacheControl = undefined;
+  else if (fresh.status === 200) storeCacheControl = opts.okCacheControl;
   else if (fresh.status === 404 && opts.notFoundCacheControl) storeCacheControl = opts.notFoundCacheControl;
 
   const headers = new Headers(fresh.headers);
@@ -608,7 +615,7 @@ function qualifyWhereForJoin(clause: string): string {
 
 async function getCachedCount(ctx: ExecutionCtx, env: Env, origin: string, where: string, params: unknown[]): Promise<number> {
   const cache = (caches as CloudflareCacheStorage).default;
-  const sig = JSON.stringify([where, params]);
+  const sig = JSON.stringify([CACHE_SCHEMA_VERSION, where, params]);
   const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(sig));
   const hash = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
   const key = new Request(`${origin}/__internal/count/${hash}`, { method: "GET" });
@@ -1197,6 +1204,11 @@ async function filters(env: Env, url: URL) {
   const cleanBrands = aggregateCanonicalCounts(brands, canonicalBrand);
   const cleanModels = aggregateCanonicalCounts(models, (value) => (isVisibleFilterValue(value) ? clean(value, 200) : ""));
 
+  const filtersCacheControl =
+    Object.keys(taxonomyCounts).length === 0 && categories.length > 0
+      ? "no-store"
+      : CACHE_FILTERS;
+
   return jsonCached(
     {
       categories: categories.map((item) => item.value),
@@ -1211,7 +1223,7 @@ async function filters(env: Env, url: URL) {
         models: cleanModels,
       },
     },
-    CACHE_FILTERS,
+    filtersCacheControl,
   );
 }
 

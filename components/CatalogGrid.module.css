@@ -622,8 +622,10 @@
   transition: background-color 120ms ease;
 }
 
-.optionRow:last-child,
-.comingSoonRow:last-child {
+.options > .optionRow:last-child,
+.options > .comingSoonRow:last-child,
+.options > .optionGroup:last-child > .optionRow:last-child,
+.options > .optionGroup:last-child > .optionGroup:last-child > .optionRow:last-child {
   border-bottom: 0;
 }
 
@@ -655,10 +657,34 @@
   transition: border-color 120ms ease, background-color 120ms ease;
 }
 
-.checkBoxSelected {
+.checkBoxSelected,
+.checkBoxPartial {
   border-color: var(--accent);
   background: var(--surface);
   color: var(--accent);
+}
+
+.optionRowL1 {
+  font-weight: 600;
+}
+
+.optionRowL2 {
+  font-weight: 500;
+}
+
+.optionRowL3 {
+  padding-left: 36px;
+  font-weight: 400;
+}
+
+.optionRowNewL2 {
+  padding-left: 32px;
+  font-weight: 500;
+}
+
+.optionRowNewL3 {
+  padding-left: 48px;
+  font-weight: 400;
 }
 
 .optionSelected:hover {
