@@ -1,4 +1,5 @@
 import type { ProductBadge } from "@/data/products";
+import type { TaxonomyTreeItem } from "@/lib/taxonomyV1";
 import {
   ALL_CATEGORY,
   HOME_FEATURED_CATEGORIES,
@@ -45,6 +46,10 @@ export type CatalogProduct = {
   slug: string;
   category: string;
   subcategory: string | null;
+  taxonomy_id?: string | null;
+  taxonomy_l1_id?: string | null;
+  taxonomy_l2_id?: string | null;
+  taxonomy_l3_id?: string | null;
   brand?: string | null;
   color?: string | null;
   model?: string | null;
@@ -72,6 +77,7 @@ export type CatalogProduct = {
 export type CatalogFilters = {
   category?: string | null;
   subcategory?: string | null;
+  taxonomy?: string | null;
   brand?: string | null;
   model?: string | null;
   search?: string | null;
@@ -108,6 +114,7 @@ export type CatalogProductsResult = {
   filters: CatalogActiveFilters;
   filterOptions: CatalogFilterOptions;
   subcategoryGroups?: Record<string, string[]>;
+  taxonomyTree?: TaxonomyTreeItem[];
 };
 
 export type CatalogCollectionResult = {
@@ -534,7 +541,7 @@ export async function getCatalogProducts(filters: CatalogFilters = {}) {
   }
 
   const page = parsePage(filters.page);
-  const pageSize = filters.pageSize || 25;
+  const pageSize = filters.pageSize || 24;
   const initialCategory = parseCategory(filters.category).toString();
   const filterOptions = await getCatalogFilterOptions(initialCategory);
   const normalized = normalizeFilters(filters, filterOptions);
@@ -588,7 +595,7 @@ export async function getCatalogCollectionProducts({
   category,
   subcategories,
   page = 1,
-  pageSize = 25,
+  pageSize = 24,
 }: {
   category: string;
   subcategories: string[];

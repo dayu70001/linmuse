@@ -1,4 +1,9 @@
 import { PRODUCT_CODE, PRODUCT_LOOKUP_LIMIT, readSelectionRequest, SELECTION_TOKEN, SHARE_LIMIT } from "../../../lib/selectionPolicy.mjs";
+import {
+  getTaxonomyNode,
+  resolveLegacyCategoryToL1Id,
+  resolveLegacySubcategoryToTaxonomyIds,
+} from "../../../lib/taxonomyV1.mjs";
 
 type D1Result<T = unknown> = {
   results?: T[];
@@ -79,6 +84,10 @@ const LIGHT_FIELDS = [
   "title",
   "category",
   "subcategory",
+  "taxonomy_id",
+  "taxonomy_l1_id",
+  "taxonomy_l2_id",
+  "taxonomy_l3_id",
   "brand",
   "model",
   "gender",
@@ -103,6 +112,10 @@ const DETAIL_FIELDS = [
   "description",
   "category",
   "subcategory",
+  "taxonomy_id",
+  "taxonomy_l1_id",
+  "taxonomy_l2_id",
+  "taxonomy_l3_id",
   "brand",
   "model",
   "gender",
@@ -222,9 +235,9 @@ const IGNORED_CACHE_PARAMS = new Set([
 // Only these business params are allowed into the normalized cache key for each
 // endpoint. Anything else (including the ignored set above) is dropped.
 const ALLOWED_CACHE_PARAMS: Record<string, readonly string[]> = {
-  catalog: ["category", "subcategory", "brand", "model", "search", "page", "pageSize", "categories", "subcategories", "brands", "sort"],
+  catalog: ["category", "subcategory", "taxonomy", "brand", "model", "search", "page", "pageSize", "categories", "subcategories", "brands", "sort"],
   latest: ["category", "page", "pageSize"],
-  filters: ["category", "subcategory", "categories", "subcategories", "search"],
+  filters: ["category", "subcategory", "taxonomy", "categories", "subcategories", "search"],
   related: ["code"],
   "sitemap-products": ["page", "pageSize", "meta"],
 };
@@ -407,6 +420,58 @@ function baseWhere() {
   };
 }
 
+const LEGACY_CATEGORY_BY_L1: Record<string, string> = {
+  clothing: "Apparel",
+  shoes: "Shoes",
+  bags: "Bags",
+  watches: "Watches",
+  accessories: "Accessories",
+  fragrances: "Fragrances",
+};
+
+function legacyCategoryForL1Id(l1Id: string): string {
+  return LEGACY_CATEGORY_BY_L1[l1Id] || l1Id;
+}
+
+function appendTaxonomyFilterClause(query: QueryBuild, nodeIds: string[]) {
+  const l1Ids = new Set<string>();
+  const l2Ids = new Set<string>();
+  const l3Ids = new Set<string>();
+  for (const id of nodeIds) {
+    const node = getTaxonomyNode(id);
+    if (!node) continue;
+    if (node.level === 1) l1Ids.add(node.id);
+    else if (node.level === 2) l2Ids.add(node.id);
+    else if (node.level === 3) l3Ids.add(node.id);
+  }
+  const clauses: string[] = [];
+  const params: string[] = [];
+  if (l1Ids.size > 0) {
+    const list = [...l1Ids];
+    const legacyList = list.map(legacyCategoryForL1Id);
+    const l1Match = list.length === 1 ? "taxonomy_l1_id = ?" : `taxonomy_l1_id IN (${list.map(() => "?").join(", ")})`;
+    const legMatch = legacyList.length === 1 ? "category = ?" : `category IN (${legacyList.map(() => "?").join(", ")})`;
+    clauses.push(`(${l1Match} OR (taxonomy_l1_id IS NULL AND ${legMatch}))`);
+    params.push(...list, ...legacyList);
+  }
+  if (l2Ids.size > 0) {
+    const list = [...l2Ids];
+    clauses.push(list.length === 1 ? "taxonomy_l2_id = ?" : `taxonomy_l2_id IN (${list.map(() => "?").join(", ")})`);
+    params.push(...list);
+  }
+  if (l3Ids.size > 0) {
+    const list = [...l3Ids];
+    clauses.push(list.length === 1 ? "taxonomy_l3_id = ?" : `taxonomy_l3_id IN (${list.map(() => "?").join(", ")})`);
+    params.push(...list);
+  }
+  if (clauses.length > 0) {
+    query.where.push(`(${clauses.join(" OR ")})`);
+    query.params.push(...params);
+    return true;
+  }
+  return false;
+}
+
 function addOptionalFilters(url: URL, query: QueryBuild, options: { includeSearch?: boolean; includeCategory?: boolean } = {}) {
   const includeCategory = options.includeCategory !== false;
   const category = clean(url.searchParams.get("category"));
@@ -416,26 +481,93 @@ function addOptionalFilters(url: URL, query: QueryBuild, options: { includeSearc
   const search = clean(url.searchParams.get("search"), 180);
 
   const readList = (name: string) => parseJsonArray(url.searchParams.get(name)).filter((value): value is string => typeof value === "string" && value.length > 0).slice(0, 100);
+  const rawTaxonomy = readList("taxonomy");
   const categories = readList("categories");
   const subcategories = readList("subcategories");
   const selectedBrands = readList("brands");
+
   if (includeCategory && category) {
-    query.where.push("category = ?");
-    query.params.push(category);
-  }
-  if (subcategories.length || categories.length) {
-    const pairs = subcategories.flatMap(value => { try { const pair = JSON.parse(value); return Array.isArray(pair) && pair.length === 2 && pair.every(x => typeof x === "string") ? [pair as string[]] : []; } catch { return []; } });
-    const clauses = categories.map(() => "category = ?");
-    const values: string[] = [...categories];
-    for (const [owner, sub] of pairs) {
-      const aliases = owner === "Bags" ? BAG_SUBCATEGORY_ALIASES[sub] || [sub] : [sub];
-      clauses.push(`(category = ? AND subcategory IN (${aliases.map(() => "?").join(", ")}))`);
-      values.push(owner, ...aliases);
+    const l1Id = resolveLegacyCategoryToL1Id(category);
+    if (l1Id) {
+      query.where.push("(taxonomy_l1_id = ? OR (taxonomy_l1_id IS NULL AND category = ?))");
+      query.params.push(l1Id, legacyCategoryForL1Id(l1Id));
+    } else {
+      query.where.push("category = ?");
+      query.params.push(category);
     }
-    if (clauses.length) { query.where.push(`(${clauses.join(" OR ")})`); query.params.push(...values); }
+  }
+
+  const resolvedTaxonomyIds = new Set<string>();
+  let hadTaxonomyInput = false;
+
+  if (rawTaxonomy.length > 0) {
+    hadTaxonomyInput = true;
+    for (const id of rawTaxonomy) {
+      if (getTaxonomyNode(id)) resolvedTaxonomyIds.add(id);
+    }
+  }
+
+  if (categories.length > 0) {
+    hadTaxonomyInput = true;
+    for (const cat of categories) {
+      const l1 = resolveLegacyCategoryToL1Id(cat);
+      if (l1) resolvedTaxonomyIds.add(l1);
+    }
+  }
+
+  const unmappedLegacySubPairs: Array<[string, string]> = [];
+  if (subcategories.length > 0) {
+    hadTaxonomyInput = true;
+    const pairs = subcategories.flatMap((value) => {
+      try {
+        const pair = JSON.parse(value);
+        return Array.isArray(pair) && pair.length === 2 && pair.every((x) => typeof x === "string") ? [pair as [string, string]] : [];
+      } catch {
+        return [];
+      }
+    });
+    for (const [owner, sub] of pairs) {
+      const mapped = resolveLegacySubcategoryToTaxonomyIds(owner, sub);
+      if (mapped.length > 0) {
+        for (const id of mapped) resolvedTaxonomyIds.add(id);
+      } else {
+        unmappedLegacySubPairs.push([owner, sub]);
+      }
+    }
+  }
+
+  if (hadTaxonomyInput) {
+    if (resolvedTaxonomyIds.size > 0 || unmappedLegacySubPairs.length > 0) {
+      const clauses: string[] = [];
+      const values: string[] = [];
+      if (resolvedTaxonomyIds.size > 0) {
+        const tempQuery: QueryBuild = { where: [], params: [] };
+        appendTaxonomyFilterClause(tempQuery, [...resolvedTaxonomyIds]);
+        if (tempQuery.where.length > 0) {
+          clauses.push(tempQuery.where[0]);
+          values.push(...(tempQuery.params as string[]));
+        }
+      }
+      for (const [owner, sub] of unmappedLegacySubPairs) {
+        const aliases = owner === "Bags" ? BAG_SUBCATEGORY_ALIASES[sub] || [sub] : [sub];
+        clauses.push(`(category = ? AND subcategory IN (${aliases.map(() => "?").join(", ")}))`);
+        values.push(owner, ...aliases);
+      }
+      if (clauses.length > 0) {
+        query.where.push(clauses.length === 1 ? clauses[0] : `(${clauses.join(" OR ")})`);
+        query.params.push(...values);
+      }
+    } else {
+      query.where.push("1 = 0");
+    }
   } else if (subcategory) {
-    query.where.push("subcategory = ?");
-    query.params.push(subcategory);
+    const mapped = resolveLegacySubcategoryToTaxonomyIds(category, subcategory);
+    if (mapped.length > 0) {
+      appendTaxonomyFilterClause(query, mapped);
+    } else {
+      query.where.push("subcategory = ?");
+      query.params.push(subcategory);
+    }
   }
   if (selectedBrands.length || brand) {
     const brands = [...new Set((selectedBrands.length ? selectedBrands : [brand]).flatMap(brandFilterValues))];
@@ -469,7 +601,7 @@ function whereSql(query: QueryBuild) {
 
 // Prefix bare column references with the `p.` alias for the JOIN query, so
 // columns shared with product_seo_content (e.g. `product_code`) are unambiguous.
-const PRODUCTS_COLUMN_RE = /\b(product_code|status|is_active|category|subcategory|brand|model|title|imported_at|created_at|slug)\b/g;
+const PRODUCTS_COLUMN_RE = /\b(product_code|status|is_active|category|subcategory|taxonomy_id|taxonomy_l1_id|taxonomy_l2_id|taxonomy_l3_id|brand|model|title|imported_at|created_at|slug)\b/g;
 function qualifyWhereForJoin(clause: string): string {
   return clause.replace(PRODUCTS_COLUMN_RE, "p.$1");
 }
@@ -497,7 +629,7 @@ async function getCachedCount(ctx: ExecutionCtx, env: Env, origin: string, where
 
 async function listProducts(ctx: ExecutionCtx, env: Env, url: URL, options: { latest?: boolean } = {}) {
   const page = positiveInt(url.searchParams.get("page"), 1, 100000);
-  const pageSize = positiveInt(url.searchParams.get("pageSize"), 25, 50);
+  const pageSize = positiveInt(url.searchParams.get("pageSize"), 24, 50);
   const query = baseWhere();
   addOptionalFilters(url, query, { includeSearch: !options.latest });
   const where = whereSql(query);
@@ -537,12 +669,23 @@ async function listProducts(ctx: ExecutionCtx, env: Env, url: URL, options: { la
 
 async function relatedProducts(env: Env, code: string) {
   const source = await env.DB.prepare(
-    "SELECT category, subcategory, brand FROM products WHERE product_code = ? AND status = 'published' AND is_active = 1",
-  ).bind(code).first<{ category: string; subcategory: string | null; brand: string | null }>();
+    "SELECT category, subcategory, taxonomy_id, taxonomy_l1_id, taxonomy_l2_id, taxonomy_l3_id, brand FROM products WHERE product_code = ? AND status = 'published' AND is_active = 1",
+  ).bind(code).first<{
+    category: string;
+    subcategory: string | null;
+    taxonomy_id: string | null;
+    taxonomy_l1_id: string | null;
+    taxonomy_l2_id: string | null;
+    taxonomy_l3_id: string | null;
+    brand: string | null;
+  }>();
   if (!source) return jsonCached({ products: [] }, CACHE_PRODUCT_404);
 
   const category = clean(source.category, 120);
   const subcategory = clean(source.subcategory, 120);
+  const taxonomyId = clean(source.taxonomy_id, 120);
+  const taxonomyL1Id = clean(source.taxonomy_l1_id, 120);
+  const taxonomyL2Id = clean(source.taxonomy_l2_id, 120);
   const brand = clean(source.brand, 120);
   const picked: string[] = [];
   const seen = new Set<string>([code]);
@@ -557,36 +700,75 @@ async function relatedProducts(env: Env, code: string) {
     }
   };
 
-  // Tier 1: same category + subcategory + brand (uses covering index idx_products_visible_cat_sub_brand_date_sort)
-  if (subcategory && brand) {
-    const t1 = await env.DB.prepare(
-      `SELECT product_code FROM products
-       WHERE status = 'published' AND is_active = 1 AND category = ? AND subcategory = ? AND brand = ? AND product_code <> ?
-       ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC LIMIT 6`,
-    ).bind(category, subcategory, brand, code).all<{ product_code: string }>();
-    appendRows(t1.results);
+  if (taxonomyId) {
+    // Tier 1: same Taxonomy V1.0 leaf + brand
+    if (brand) {
+      const t1 = await env.DB.prepare(
+        `SELECT product_code FROM products
+         WHERE status = 'published' AND is_active = 1 AND taxonomy_id = ? AND brand = ? AND product_code <> ?
+         ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC LIMIT 6`,
+      ).bind(taxonomyId, brand, code).all<{ product_code: string }>();
+      appendRows(t1.results);
+    }
+
+    // Tier 2: same Taxonomy V1.0 leaf
+    if (picked.length < 6) {
+      const exclude = [code, ...picked];
+      const t2 = await env.DB.prepare(
+        `SELECT product_code FROM products
+         WHERE status = 'published' AND is_active = 1 AND taxonomy_id = ? AND product_code NOT IN (${exclude.map(() => "?").join(", ")})
+         ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC LIMIT ?`,
+      ).bind(taxonomyId, ...exclude, 6 - picked.length).all<{ product_code: string }>();
+      appendRows(t2.results);
+    }
+
+    // Tier 3: same Taxonomy V1.0 L2 branch
+    if (picked.length < 6 && taxonomyL2Id) {
+      const exclude = [code, ...picked];
+      const t3 = await env.DB.prepare(
+        `SELECT product_code FROM products
+         WHERE status = 'published' AND is_active = 1 AND taxonomy_l2_id = ? AND product_code NOT IN (${exclude.map(() => "?").join(", ")})
+         ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC LIMIT ?`,
+      ).bind(taxonomyL2Id, ...exclude, 6 - picked.length).all<{ product_code: string }>();
+      appendRows(t3.results);
+    }
+  } else {
+    // Fallback for unclassified items: legacy subcategory + brand
+    if (subcategory && brand) {
+      const t1 = await env.DB.prepare(
+        `SELECT product_code FROM products
+         WHERE status = 'published' AND is_active = 1 AND category = ? AND subcategory = ? AND brand = ? AND product_code <> ?
+         ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC LIMIT 6`,
+      ).bind(category, subcategory, brand, code).all<{ product_code: string }>();
+      appendRows(t1.results);
+    }
+
+    if (picked.length < 6 && subcategory) {
+      const exclude = [code, ...picked];
+      const t2 = await env.DB.prepare(
+        `SELECT product_code FROM products
+         WHERE status = 'published' AND is_active = 1 AND category = ? AND subcategory = ? AND product_code NOT IN (${exclude.map(() => "?").join(", ")})
+         ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC LIMIT ?`,
+      ).bind(category, subcategory, ...exclude, 6 - picked.length).all<{ product_code: string }>();
+      appendRows(t2.results);
+    }
   }
 
-  // Tier 2: same category + subcategory (uses covering index idx_products_visible_cat_sub_date_sort)
-  if (picked.length < 6 && subcategory) {
-    const exclude = [code, ...picked];
-    const t2 = await env.DB.prepare(
-      `SELECT product_code FROM products
-       WHERE status = 'published' AND is_active = 1 AND category = ? AND subcategory = ? AND product_code NOT IN (${exclude.map(() => "?").join(", ")})
-       ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC LIMIT ?`,
-    ).bind(category, subcategory, ...exclude, 6 - picked.length).all<{ product_code: string }>();
-    appendRows(t2.results);
-  }
-
-  // Tier 3: same category fallback (uses covering index idx_products_visible_cat_date_sort)
+  // Final tier: same L1 category fallback
   if (picked.length < 6) {
     const exclude = [code, ...picked];
-    const t3 = await env.DB.prepare(
-      `SELECT product_code FROM products
-       WHERE status = 'published' AND is_active = 1 AND category = ? AND product_code NOT IN (${exclude.map(() => "?").join(", ")})
-       ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC LIMIT ?`,
-    ).bind(category, ...exclude, 6 - picked.length).all<{ product_code: string }>();
-    appendRows(t3.results);
+    const t4 = taxonomyL1Id
+      ? await env.DB.prepare(
+          `SELECT product_code FROM products
+           WHERE status = 'published' AND is_active = 1 AND taxonomy_l1_id = ? AND product_code NOT IN (${exclude.map(() => "?").join(", ")})
+           ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC LIMIT ?`,
+        ).bind(taxonomyL1Id, ...exclude, 6 - picked.length).all<{ product_code: string }>()
+      : await env.DB.prepare(
+          `SELECT product_code FROM products
+           WHERE status = 'published' AND is_active = 1 AND category = ? AND product_code NOT IN (${exclude.map(() => "?").join(", ")})
+           ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC LIMIT ?`,
+        ).bind(category, ...exclude, 6 - picked.length).all<{ product_code: string }>();
+    appendRows(t4.results);
   }
 
   if (!picked.length) return jsonCached({ products: [] }, CACHE_RELATED);
@@ -957,8 +1139,14 @@ function buildSeoContentBundle(row: SeoContentRow) {
 async function distinctValues(env: Env, column: string, category: string) {
   const query = baseWhere();
   if (category) {
-    query.where.push("category = ?");
-    query.params.push(category);
+    const l1Id = resolveLegacyCategoryToL1Id(category);
+    if (l1Id) {
+      query.where.push("(taxonomy_l1_id = ? OR (taxonomy_l1_id IS NULL AND category = ?))");
+      query.params.push(l1Id, legacyCategoryForL1Id(l1Id));
+    } else {
+      query.where.push("category = ?");
+      query.params.push(category);
+    }
   }
   query.where.push(`${column} IS NOT NULL`);
   query.where.push(`${column} != ''`);
@@ -971,15 +1159,29 @@ async function distinctValues(env: Env, column: string, category: string) {
 
 async function filters(env: Env, url: URL) {
   const category = clean(url.searchParams.get("category"));
-  const categoriesRows = await env.DB
-    .prepare("SELECT category AS value, COUNT(*) AS count FROM products WHERE status = ? AND is_active = ? AND category IS NOT NULL AND category != '' GROUP BY category ORDER BY count DESC, value ASC")
-    .bind("published", 1)
-    .all<{ value: string; count: number }>();
-  const categories = (categoriesRows.results || []).map((row) => ({ value: row.value, count: row.count }));
-  const [subcategories, models] = await Promise.all([
+  const [categoriesRows, taxonomyRows, subcategories, models] = await Promise.all([
+    env.DB
+      .prepare("SELECT category AS value, COUNT(*) AS count FROM products WHERE status = ? AND is_active = ? AND category IS NOT NULL AND category != '' GROUP BY category ORDER BY count DESC, value ASC")
+      .bind("published", 1)
+      .all<{ value: string; count: number }>(),
+    env.DB
+      .prepare("SELECT taxonomy_l1_id, taxonomy_l2_id, taxonomy_l3_id, COUNT(*) AS count FROM products WHERE status = ? AND is_active = ? GROUP BY taxonomy_l1_id, taxonomy_l2_id, taxonomy_l3_id")
+      .bind("published", 1)
+      .all<{ taxonomy_l1_id: string | null; taxonomy_l2_id: string | null; taxonomy_l3_id: string | null; count: number }>(),
     distinctValues(env, "subcategory", category),
     distinctValues(env, "model", category),
   ]);
+
+  const taxonomyCounts: Record<string, number> = {};
+  for (const row of taxonomyRows.results || []) {
+    const count = Number(row.count || 0);
+    if (count <= 0) continue;
+    if (row.taxonomy_l1_id) taxonomyCounts[row.taxonomy_l1_id] = (taxonomyCounts[row.taxonomy_l1_id] || 0) + count;
+    if (row.taxonomy_l2_id) taxonomyCounts[row.taxonomy_l2_id] = (taxonomyCounts[row.taxonomy_l2_id] || 0) + count;
+    if (row.taxonomy_l3_id) taxonomyCounts[row.taxonomy_l3_id] = (taxonomyCounts[row.taxonomy_l3_id] || 0) + count;
+  }
+
+  const categories = (categoriesRows.results || []).map((row) => ({ value: row.value, count: row.count }));
   const brandQuery = baseWhere();
   const brandUrl = new URL(url);
   brandUrl.searchParams.delete("brand"); brandUrl.searchParams.delete("brands");
@@ -1001,6 +1203,7 @@ async function filters(env: Env, url: URL) {
       subcategories: cleanSubcategories.map((item) => item.value),
       brands: cleanBrands.map((item) => item.value),
       models: cleanModels.map((item) => item.value),
+      taxonomyCounts,
       counts: {
         categories,
         subcategories: cleanSubcategories,
@@ -1060,7 +1263,7 @@ const catalogApiWorker = {
 
       if (pathname === "/catalog") {
         const page = positiveInt(url.searchParams.get("page"), 1, 100000);
-        const pageSize = positiveInt(url.searchParams.get("pageSize"), 25, 50);
+        const pageSize = positiveInt(url.searchParams.get("pageSize"), 24, 50);
         return serveCached(ctx, {
           endpoint: "catalog",
           key: normalizedCacheKey(request, "catalog"),
@@ -1072,7 +1275,7 @@ const catalogApiWorker = {
 
       if (pathname === "/latest") {
         const page = positiveInt(url.searchParams.get("page"), 1, 100000);
-        const pageSize = positiveInt(url.searchParams.get("pageSize"), 25, 50);
+        const pageSize = positiveInt(url.searchParams.get("pageSize"), 24, 50);
         return serveCached(ctx, {
           endpoint: "latest",
           key: normalizedCacheKey(request, "latest"),

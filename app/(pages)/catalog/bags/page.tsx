@@ -80,7 +80,7 @@ export default async function BagsCatalogPage() {
   const catalog = await getCatalogProducts({
     category: "Bags",
     page: "1",
-    pageSize: 25,
+    pageSize: 24,
   });
 
   return (

@@ -2,7 +2,6 @@ import type { Metadata } from "next";
 import { CatalogGrid } from "@/components/CatalogGrid";
 import { getCatalogProducts } from "@/lib/products";
 import { buildCanonical, SITE_NAME } from "@/lib/seo";
-import { headers } from "next/headers";
 import { Suspense } from "react";
 
 const title = "New Arrivals | LINMUSE";
@@ -34,9 +33,7 @@ export const metadata: Metadata = {
   },
 };
 
-function getPageSize(userAgent: string, mobileHint: string | null) {
-  return mobileHint === "?1" || /Mobile|Android|iPhone|iPad|iPod/i.test(userAgent) ? 20 : 25;
-}
+const DEFAULT_NEW_ARRIVALS_PAGE_SIZE = 24;
 
 export default async function NewArrivalsPage({
   searchParams,
@@ -44,6 +41,7 @@ export default async function NewArrivalsPage({
   searchParams?: Promise<{
     category?: string;
     subcategory?: string;
+    taxonomy?: string;
     brand?: string;
     model?: string;
     search?: string;
@@ -55,16 +53,16 @@ export default async function NewArrivalsPage({
   }>;
 }) {
   const params = await searchParams;
-  const headerList = await headers();
   const catalog = await getCatalogProducts({
     category: params?.category,
     subcategory: params?.subcategory,
+    taxonomy: params?.taxonomy,
     brand: params?.brand,
     model: params?.model,
     search: params?.search,
     page: params?.page,
     categories: params?.categories, subcategories: params?.subcategories, brands: params?.brands, sort: params?.sort,
-    pageSize: getPageSize(headerList.get("user-agent") || "", headerList.get("sec-ch-ua-mobile")),
+    pageSize: DEFAULT_NEW_ARRIVALS_PAGE_SIZE,
     onlyNew: true,
   });
 

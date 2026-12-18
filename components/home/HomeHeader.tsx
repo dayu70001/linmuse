@@ -13,7 +13,7 @@ import styles from "./Home.module.css";
 const NAV_ITEMS = [
   { href: "/new-arrivals", label: "New Arrivals" },
   { href: "/catalog", label: "Catalogue" },
-  { href: "/catalog?category=Apparel", label: "Clothing" },
+  { href: "/catalog?category=Clothing", label: "Clothing" },
   { href: "/catalog?category=Shoes", label: "Shoes" },
   { href: "/catalog?category=Bags", label: "Bags" },
   { href: "/catalog?category=Watches", label: "Watches" },

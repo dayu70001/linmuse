@@ -10,7 +10,7 @@ import styles from "@/components/ProductDetail.module.css";
 import home from "@/components/home/Home.module.css";
 import { cleanProductDescription } from "@/lib/cleanProductDescription";
 import { getCatalogProductBySlug } from "@/lib/products";
-import { isVisibleTaxonomyValue } from "@/lib/catalogTaxonomy";
+import { formatProductTaxonomy } from "@/lib/taxonomyV1";
 import { getRelatedProductsFromD1 } from "@/lib/productsD1Api";
 import type { CatalogProduct } from "@/lib/products";
 import { brandedTitle, buildCanonical, jsonLdStringify, safeAbsoluteUrl, SITE_NAME } from "@/lib/seo";
@@ -125,10 +125,12 @@ export default async function ProductDetailPage({
   const seo = product.seo_content;
   const displayTitle = seo?.display_title || product.title_en;
   const intro = isMeaningful(product.description_en) ? product.description_en : null;
+  const tax = formatProductTaxonomy(product.taxonomy_id, product.category);
+  const displayCategory = tax.l1Name || (product.category === "Apparel" ? "Clothing" : product.category);
   const facts = [
     ["Brand", product.brand],
-    ["Category", product.category === "Apparel" ? "Clothing" : product.category],
-    ["Product Type", isVisibleTaxonomyValue(product.subcategory) ? product.subcategory : null],
+    ["Category", displayCategory],
+    ["Product Type", tax.productType],
     ["Colour", product.color || product.colors_display],
     ["Size", product.sizes_display],
   ].filter(([, value]) => isMeaningful(value));
@@ -142,7 +144,7 @@ export default async function ProductDetailPage({
     name: title,
     description,
     sku: product.product_code,
-    category: product.category,
+    category: tax.fullPath || displayCategory,
     image: images,
     brand: {
       "@type": "Brand",
@@ -169,8 +171,8 @@ export default async function ProductDetailPage({
       {
         "@type": "ListItem",
         position: 3,
-        name: product.category,
-        item: buildCanonical(`/catalog?category=${encodeURIComponent(product.category)}`),
+        name: displayCategory,
+        item: buildCanonical(`/catalog?category=${encodeURIComponent(tax.l1Id || product.category)}`),
       },
       {
         "@type": "ListItem",

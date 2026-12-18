@@ -32,7 +32,7 @@ type CategoryDef = {
 };
 
 const CATEGORIES: CategoryDef[] = [
-  { name: "Clothing", href: "/catalog?category=Apparel", staticImage: IMG.clothing },
+  { name: "Clothing", href: "/catalog?category=Clothing", staticImage: IMG.clothing },
   { name: "Shoes", href: "/catalog?category=Shoes", staticImage: IMG.shoes },
   { name: "Bags", href: "/catalog?category=Bags", staticImage: IMG.bags },
   { name: "Watches", href: "/catalog?category=Watches", staticImage: IMG.watches },

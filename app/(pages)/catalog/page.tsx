@@ -1,13 +1,14 @@
 import type { Metadata } from "next";
 import { CatalogGrid } from "@/components/CatalogGrid";
 import { getCatalogProducts } from "@/lib/products";
+import { resolveLegacyCategoryToL1Id, TAXONOMY_L1_TO_DISPLAY_NAME } from "@/lib/taxonomyV1";
 import { buildCanonical, SITE_NAME } from "@/lib/seo";
-import { headers } from "next/headers";
 import { Suspense } from "react";
 
 type CatalogSearchParams = {
   category?: string;
   subcategory?: string;
+  taxonomy?: string;
   brand?: string;
   model?: string;
   search?: string;
@@ -18,20 +19,15 @@ type CatalogSearchParams = {
   sort?: string;
 };
 
-const categoryTitles: Record<string, string> = {
-  Apparel: "Apparel Catalog | LINMUSE",
-  Shoes: "Shoes Catalog | LINMUSE",
-  Watches: "Watches Catalog | LINMUSE",
-  Bags: "Bags Catalog | LINMUSE",
-  Accessories: "Accessories Catalog | LINMUSE",
-  Fragrances: "Fragrances Catalog | LINMUSE",
-};
-
 const catalogDescription =
-  "Browse LINMUSE apparel, shoes, watches, bags and accessories by category and product code for retail and wholesale inquiries.";
+  "Browse LINMUSE clothing, shoes, bags, watches and accessories by category and product code.";
 
 function catalogTitle(category: string | undefined) {
-  return category && categoryTitles[category] ? categoryTitles[category] : "Catalog | LINMUSE";
+  const l1Id = resolveLegacyCategoryToL1Id(category);
+  if (l1Id && TAXONOMY_L1_TO_DISPLAY_NAME[l1Id]) {
+    return `${TAXONOMY_L1_TO_DISPLAY_NAME[l1Id]} Catalog | LINMUSE`;
+  }
+  return "Catalog | LINMUSE";
 }
 
 export async function generateMetadata({
@@ -69,9 +65,7 @@ export async function generateMetadata({
   };
 }
 
-function getPageSize(userAgent: string, mobileHint: string | null) {
-  return mobileHint === "?1" || /Mobile|Android|iPhone|iPad|iPod/i.test(userAgent) ? 20 : 25;
-}
+const DEFAULT_CATALOG_PAGE_SIZE = 24;
 
 export default async function CatalogPage({
   searchParams,
@@ -79,16 +73,16 @@ export default async function CatalogPage({
   searchParams?: Promise<CatalogSearchParams>;
 }) {
   const params = await searchParams;
-  const headerList = await headers();
   const catalog = await getCatalogProducts({
     category: params?.category,
     subcategory: params?.subcategory,
+    taxonomy: params?.taxonomy,
     brand: params?.brand,
     model: params?.model,
     search: params?.search,
     page: params?.page,
     categories: params?.categories, subcategories: params?.subcategories, brands: params?.brands, sort: params?.sort,
-    pageSize: getPageSize(headerList.get("user-agent") || "", headerList.get("sec-ch-ua-mobile")),
+    pageSize: DEFAULT_CATALOG_PAGE_SIZE,
   });
 
   return (
