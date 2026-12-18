@@ -53,8 +53,9 @@ export function CatalogGrid({
   const [sortOpen, setSortOpen] = useState(false);
   const sortRef = useRef<HTMLDivElement>(null);
   const [jumpOpen, setJumpOpen] = useState(false);
-  const [activePageRange, setActivePageRange] = useState(0);
   const jumpRef = useRef<HTMLElement>(null);
+  const pageListRef = useRef<HTMLDivElement>(null);
+  const activePageOptionRef = useRef<HTMLButtonElement>(null);
 
   const f = catalog.filters;
   const paramsKey = params.toString();
@@ -229,6 +230,11 @@ export function CatalogGrid({
 
   useEffect(() => {
     if (!jumpOpen) return;
+    const list = pageListRef.current;
+    const active = activePageOptionRef.current;
+    if (list && active) {
+      list.scrollTop = Math.max(0, active.offsetTop - Math.floor((list.clientHeight - active.offsetHeight) / 2));
+    }
     const close = (e: PointerEvent) => {
       if (!jumpRef.current?.contains(e.target as Node)) {
         setJumpOpen(false);
@@ -247,22 +253,11 @@ export function CatalogGrid({
     };
   }, [jumpOpen]);
 
-  const PAGE_RANGE_SIZE = 24;
-  const pageRanges = useMemo(() => {
-    const out: Array<{ start: number; end: number }> = [];
-    for (let start = 1; start <= catalog.totalPages; start += PAGE_RANGE_SIZE) {
-      out.push({ start, end: Math.min(catalog.totalPages, start + PAGE_RANGE_SIZE - 1) });
-    }
-    return out;
-  }, [catalog.totalPages]);
-
-  const safeRangeIdx = Math.min(activePageRange, Math.max(0, pageRanges.length - 1));
-  const currentRange = pageRanges[safeRangeIdx] || { start: 1, end: catalog.totalPages };
-  const visiblePageNumbers = useMemo(() => {
+  const pageNumbers = useMemo(() => {
     const nums: number[] = [];
-    for (let n = currentRange.start; n <= currentRange.end; n++) nums.push(n);
+    for (let n = 1; n <= catalog.totalPages; n++) nums.push(n);
     return nums;
-  }, [currentRange.start, currentRange.end]);
+  }, [catalog.totalPages]);
 
   useEffect(() => {
     if (!panel) return;
@@ -664,12 +659,8 @@ export function CatalogGrid({
               type="button"
               className={styles.pagePickerTrigger}
               aria-expanded={jumpOpen}
-              onClick={() => {
-                if (!jumpOpen) {
-                  setActivePageRange(Math.floor((catalog.page - 1) / PAGE_RANGE_SIZE));
-                }
-                setJumpOpen((v) => !v);
-              }}
+              aria-haspopup="listbox"
+              onClick={() => setJumpOpen((v) => !v)}
             >
               <span>
                 Page {catalog.page} of {catalog.totalPages}
@@ -705,47 +696,35 @@ export function CatalogGrid({
           </div>
 
           {jumpOpen && (
-            <div className={styles.pageSelectorPanel} role="region" aria-label="Select page">
-              <div className={styles.pageSelectorTitle}>Select page</div>
-
-              {pageRanges.length > 1 && (
-                <div className={styles.pageRangeList} role="tablist" aria-label="Page ranges">
-                  {pageRanges.map((r, idx) => (
-                    <button
-                      key={r.start}
-                      type="button"
-                      role="tab"
-                      aria-selected={idx === safeRangeIdx}
-                      className={`${styles.pageRangeBtn} ${idx === safeRangeIdx ? styles.pageRangeBtnActive : ""}`}
-                      onClick={() => setActivePageRange(idx)}
-                    >
-                      {r.start}–{r.end}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              <div className={styles.pageNumberGrid}>
-                {visiblePageNumbers.map((num) => {
-                  const isCurrent = num === catalog.page;
-                  return (
-                    <button
-                      key={num}
-                      type="button"
-                      aria-current={isCurrent ? "page" : undefined}
-                      className={`${styles.pageNumBtn} ${isCurrent ? styles.pageNumBtnActive : ""}`}
-                      onClick={() => {
-                        setJumpOpen(false);
-                        if (!isCurrent) {
-                          router.push(href({ page: num }));
-                        }
-                      }}
-                    >
-                      {num}
-                    </button>
-                  );
-                })}
-              </div>
+            <div
+              ref={pageListRef}
+              className={styles.pageList}
+              role="listbox"
+              aria-label="Select page"
+            >
+              {pageNumbers.map((num) => {
+                const isCurrent = num === catalog.page;
+                return (
+                  <button
+                    key={num}
+                    ref={isCurrent ? activePageOptionRef : undefined}
+                    type="button"
+                    role="option"
+                    aria-selected={isCurrent}
+                    aria-current={isCurrent ? "page" : undefined}
+                    className={`${styles.pageListRow} ${isCurrent ? styles.pageListRowActive : ""}`}
+                    onClick={() => {
+                      setJumpOpen(false);
+                      if (!isCurrent) {
+                        router.push(href({ page: num }));
+                      }
+                    }}
+                  >
+                    <span>Page {num}</span>
+                    {isCurrent && <Check size={15} strokeWidth={2} aria-hidden="true" />}
+                  </button>
+                );
+              })}
             </div>
           )}
         </nav>

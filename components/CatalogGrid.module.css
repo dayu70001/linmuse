@@ -375,96 +375,55 @@
   color: var(--accent);
 }
 
-.pageSelectorPanel {
-  width: 100%;
-  max-width: 360px;
-  margin-top: 14px;
-  padding: 14px;
+.pageList {
+  position: relative;
+  width: 168px;
+  max-height: 220px;
+  margin-top: 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 4px;
 }
 
-.pageSelectorTitle {
-  margin-bottom: 10px;
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: 0.04em;
-  color: var(--muted);
-  text-align: center;
-}
-
-.pageRangeList {
+.pageListRow {
   display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 6px;
-  margin-bottom: 12px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid rgb(221 216 207 / 60%);
-}
-
-.pageRangeBtn {
-  display: inline-flex;
   align-items: center;
-  justify-content: center;
-  min-height: 30px;
-  padding: 0 9px;
-  border: 1px solid var(--line);
-  border-radius: 2px;
-  background: var(--surface);
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 400;
-  cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
-}
-
-.pageRangeBtn:hover {
-  background: var(--soft);
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  height: 44px;
+  min-height: 44px;
+  padding: 0 14px;
+  border-bottom: 1px solid rgb(221 216 207 / 50%);
+  background: transparent;
   color: var(--ink);
+  font-size: 13.5px;
+  font-weight: 400;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease;
 }
 
-.pageRangeBtnActive {
-  border-color: var(--accent);
+.pageListRow:last-child {
+  border-bottom: 0;
+}
+
+.pageListRow:hover {
+  background: #f5f2ec;
+}
+
+.pageListRowActive {
   background: var(--soft);
   color: var(--accent);
   font-weight: 500;
 }
 
-.pageNumberGrid {
-  display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 6px;
-}
-
-.pageNumBtn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 0;
-  height: 44px;
-  padding: 0 4px;
-  border: 1px solid var(--line);
-  border-radius: 2px;
-  background: var(--surface);
-  color: var(--ink);
-  font-size: 13.5px;
-  font-weight: 400;
-  cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
-}
-
-.pageNumBtn:hover:not(.pageNumBtnActive) {
-  background: var(--soft);
-  border-color: var(--muted);
-}
-
-.pageNumBtnActive {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: #ffffff;
-  font-weight: 500;
+.pageListRowActive svg {
+  display: block;
+  flex-shrink: 0;
+  color: var(--accent);
 }
 
 .layer {
@@ -867,10 +826,6 @@
 
   .pageBtnText {
     display: inline;
-  }
-
-  .pageSelectorPanel {
-    max-width: 400px;
   }
 }
 
