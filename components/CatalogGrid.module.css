@@ -286,12 +286,18 @@
   font-size: 14px;
 }
 
+.paginationWrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin-top: 32px;
+}
+
 .pagination {
   display: flex;
   justify-content: center;
   align-items: center;
   gap: 12px;
-  margin-top: 32px;
   font-size: 13px;
   color: var(--ink);
 }
@@ -339,12 +345,6 @@
   display: none;
 }
 
-.pagePicker {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-}
-
 .pagePickerTrigger {
   display: inline-flex;
   align-items: center;
@@ -375,69 +375,96 @@
   color: var(--accent);
 }
 
-.jumpPopover {
-  position: absolute;
-  left: 50%;
-  bottom: calc(100% + 8px);
-  transform: translateX(-50%);
-  z-index: 40;
-  padding: 10px;
+.pageSelectorPanel {
+  width: 100%;
+  max-width: 360px;
+  margin-top: 14px;
+  padding: 14px;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 4px;
-  box-shadow: 0 8px 24px rgb(37 38 35 / 12%);
-  white-space: nowrap;
 }
 
-.jumpForm {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.jumpForm input {
-  width: 72px;
-  height: 38px;
-  border: 1px solid var(--line);
-  border-radius: 2px;
-  padding: 0 8px;
-  background: var(--soft);
-  color: var(--ink);
+.pageSelectorTitle {
+  margin-bottom: 10px;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  color: var(--muted);
   text-align: center;
-  font-size: 16px;
 }
 
-.jumpForm input:focus {
-  outline: 0;
-  border-color: var(--muted);
+.pageRangeList {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgb(221 216 207 / 60%);
 }
 
-.jumpForm button {
+.pageRangeBtn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 38px;
-  padding: 0 14px;
-  border: 1px solid var(--accent);
+  min-height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
   border-radius: 2px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.pageRangeBtn:hover {
+  background: var(--soft);
+  color: var(--ink);
+}
+
+.pageRangeBtnActive {
+  border-color: var(--accent);
+  background: var(--soft);
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.pageNumberGrid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.pageNumBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  height: 44px;
+  padding: 0 4px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13.5px;
+  font-weight: 400;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.pageNumBtn:hover:not(.pageNumBtnActive) {
+  background: var(--soft);
+  border-color: var(--muted);
+}
+
+.pageNumBtnActive {
+  border-color: var(--accent);
   background: var(--accent);
   color: #ffffff;
-  font-size: 13.5px;
   font-weight: 500;
-  cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease;
-}
-
-.jumpForm button:hover {
-  background: #271e18;
-  border-color: #271e18;
-}
-
-.jumpError {
-  margin-top: 6px;
-  font-size: 12px;
-  color: #9e3a2b;
-  text-align: center;
 }
 
 .layer {
@@ -834,16 +861,16 @@
     font-size: 14px;
   }
 
-  .jumpForm input {
-    font-size: 14px;
-  }
-
   .pageBtn {
     padding: 0 14px;
   }
 
   .pageBtnText {
     display: inline;
+  }
+
+  .pageSelectorPanel {
+    max-width: 400px;
   }
 }
 

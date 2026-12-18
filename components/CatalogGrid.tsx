@@ -53,10 +53,8 @@ export function CatalogGrid({
   const [sortOpen, setSortOpen] = useState(false);
   const sortRef = useRef<HTMLDivElement>(null);
   const [jumpOpen, setJumpOpen] = useState(false);
-  const [jumpValue, setJumpValue] = useState(String(catalog.page));
-  const [jumpError, setJumpError] = useState<string | null>(null);
-  const jumpRef = useRef<HTMLDivElement>(null);
-  const jumpInputRef = useRef<HTMLInputElement>(null);
+  const [activePageRange, setActivePageRange] = useState(0);
+  const jumpRef = useRef<HTMLElement>(null);
 
   const f = catalog.filters;
   const paramsKey = params.toString();
@@ -70,7 +68,6 @@ export function CatalogGrid({
     setDrillL2Id(null);
     setSortOpen(false);
     setJumpOpen(false);
-    setJumpError(null);
   }
 
   const category = f.category === "All" ? "" : f.category;
@@ -101,9 +98,9 @@ export function CatalogGrid({
     return taxonomyTree;
   }, [isFragrances, isScoped, taxonomyTree]);
 
-  // Only Catalogue has 3 filter boxes (Category | Type | Brand).
-  // New Arrivals and all dedicated category pages use 2 filter boxes (Category | Brand).
-  const showTypeControl = !isScoped && !onlyNew;
+  // Catalogue and New Arrivals both have 3 filter boxes (Category | Type | Brand).
+  // All dedicated category pages use 2 filter boxes (Category | Brand).
+  const showTypeControl = !isScoped;
 
   // Parse active effective taxonomy IDs from canonical `?taxonomy=` + legacy params.
   const currentTaxonomyIds = useMemo(() => {
@@ -209,7 +206,6 @@ export function CatalogGrid({
       setDrillL2Id(null);
       setSortOpen(false);
       setJumpOpen(false);
-      setJumpError(null);
     };
     window.addEventListener("linmuse-header-open", close);
     return () => window.removeEventListener("linmuse-header-open", close);
@@ -233,18 +229,14 @@ export function CatalogGrid({
 
   useEffect(() => {
     if (!jumpOpen) return;
-    jumpInputRef.current?.focus();
-    jumpInputRef.current?.select();
     const close = (e: PointerEvent) => {
       if (!jumpRef.current?.contains(e.target as Node)) {
         setJumpOpen(false);
-        setJumpError(null);
       }
     };
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setJumpOpen(false);
-        setJumpError(null);
       }
     };
     document.addEventListener("pointerdown", close);
@@ -254,6 +246,23 @@ export function CatalogGrid({
       document.removeEventListener("keydown", key);
     };
   }, [jumpOpen]);
+
+  const PAGE_RANGE_SIZE = 24;
+  const pageRanges = useMemo(() => {
+    const out: Array<{ start: number; end: number }> = [];
+    for (let start = 1; start <= catalog.totalPages; start += PAGE_RANGE_SIZE) {
+      out.push({ start, end: Math.min(catalog.totalPages, start + PAGE_RANGE_SIZE - 1) });
+    }
+    return out;
+  }, [catalog.totalPages]);
+
+  const safeRangeIdx = Math.min(activePageRange, Math.max(0, pageRanges.length - 1));
+  const currentRange = pageRanges[safeRangeIdx] || { start: 1, end: catalog.totalPages };
+  const visiblePageNumbers = useMemo(() => {
+    const nums: number[] = [];
+    for (let n = currentRange.start; n <= currentRange.end; n++) nums.push(n);
+    return nums;
+  }, [currentRange.start, currentRange.end]);
 
   useEffect(() => {
     if (!panel) return;
@@ -290,94 +299,33 @@ export function CatalogGrid({
   const toggleDraftItem = (id: string) =>
     setDraft((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
 
-  // Grouped tree selection helpers for 2-box Category panels (Scoped pages & New Arrivals)
-  const isL2Full = (l2: TaxonomyTreeItem, l1?: TaxonomyTreeItem): boolean => {
-    if (l1 && draft.includes(l1.id)) return true;
+  // Grouped tree selection helpers for 2-box Category panels (Scoped category pages)
+  const isL2Full = (l2: TaxonomyTreeItem): boolean => {
     if (draft.includes(l2.id)) return true;
     return l2.children.length > 0 && l2.children.every((c) => draft.includes(c.id));
   };
 
-  const isL2Partial = (l2: TaxonomyTreeItem, l1?: TaxonomyTreeItem): boolean => {
-    if (isL2Full(l2, l1)) return false;
+  const isL2Partial = (l2: TaxonomyTreeItem): boolean => {
+    if (isL2Full(l2)) return false;
     return l2.children.some((c) => draft.includes(c.id));
   };
 
-  const isL1Full = (l1: TaxonomyTreeItem): boolean => {
-    if (draft.includes(l1.id)) return true;
-    return l1.children.length > 0 && l1.children.every((l2) => isL2Full(l2));
-  };
-
-  const isL1Partial = (l1: TaxonomyTreeItem): boolean => {
-    if (isL1Full(l1)) return false;
-    return l1.children.some((l2) => isL2Full(l2) || isL2Partial(l2));
-  };
-
-  const toggleGroupedL1 = (l1: TaxonomyTreeItem) => {
-    const desc = new Set<string>();
-    for (const l2 of l1.children) {
-      desc.add(l2.id);
-      for (const l3 of l2.children) desc.add(l3.id);
-    }
+  const toggleGroupedL2 = (l2: TaxonomyTreeItem) => {
+    const childIds = new Set(l2.children.map((c) => c.id));
     setDraft((prev) => {
       const full =
-        prev.includes(l1.id) ||
-        (l1.children.length > 0 &&
-          l1.children.every(
-            (l2) =>
-              prev.includes(l2.id) ||
-              (l2.children.length > 0 && l2.children.every((c) => prev.includes(c.id))),
-          ));
-      const cleaned = prev.filter((x) => x !== l1.id && !desc.has(x));
-      return full ? cleaned : [...cleaned, l1.id];
+        prev.includes(l2.id) ||
+        (l2.children.length > 0 && l2.children.every((c) => prev.includes(c.id)));
+      const cleaned = prev.filter((x) => x !== l2.id && !childIds.has(x));
+      return full ? cleaned : [...cleaned, l2.id];
     });
   };
 
-  const toggleGroupedL2 = (l2: TaxonomyTreeItem, l1?: TaxonomyTreeItem) => {
+  const toggleGroupedL3 = (l3Id: string, l2: TaxonomyTreeItem) => {
     const childIds = new Set(l2.children.map((c) => c.id));
     setDraft((prev) => {
       let next: string[];
-      if (l1 && prev.includes(l1.id)) {
-        next = [
-          ...prev.filter((x) => x !== l1.id),
-          ...l1.children.filter((s) => s.id !== l2.id).map((s) => s.id),
-        ];
-      } else {
-        const full =
-          prev.includes(l2.id) ||
-          (l2.children.length > 0 && l2.children.every((c) => prev.includes(c.id)));
-        const cleaned = prev.filter((x) => x !== l2.id && !childIds.has(x));
-        next = full ? cleaned : [...cleaned, l2.id];
-      }
-      if (l1 && l1.children.length > 0) {
-        const allSiblingsFull = l1.children.every(
-          (s) =>
-            next.includes(s.id) ||
-            (s.children.length > 0 && s.children.every((c) => next.includes(c.id))),
-        );
-        if (allSiblingsFull) {
-          const desc = new Set<string>();
-          for (const s of l1.children) {
-            desc.add(s.id);
-            for (const c of s.children) desc.add(c.id);
-          }
-          return [...next.filter((x) => x !== l1.id && !desc.has(x)), l1.id];
-        }
-      }
-      return next;
-    });
-  };
-
-  const toggleGroupedL3 = (l3Id: string, l2: TaxonomyTreeItem, l1?: TaxonomyTreeItem) => {
-    const childIds = new Set(l2.children.map((c) => c.id));
-    setDraft((prev) => {
-      let next: string[];
-      if (l1 && prev.includes(l1.id)) {
-        next = [
-          ...prev.filter((x) => x !== l1.id),
-          ...l1.children.filter((s) => s.id !== l2.id).map((s) => s.id),
-          ...l2.children.filter((c) => c.id !== l3Id).map((c) => c.id),
-        ];
-      } else if (prev.includes(l2.id)) {
+      if (prev.includes(l2.id)) {
         next = [
           ...prev.filter((x) => x !== l2.id),
           ...l2.children.filter((c) => c.id !== l3Id).map((c) => c.id),
@@ -387,21 +335,6 @@ export function CatalogGrid({
       }
       if (l2.children.length > 0 && l2.children.every((c) => next.includes(c.id))) {
         next = [...next.filter((x) => !childIds.has(x)), l2.id];
-      }
-      if (l1 && l1.children.length > 0) {
-        const allSiblingsFull = l1.children.every(
-          (s) =>
-            next.includes(s.id) ||
-            (s.children.length > 0 && s.children.every((c) => next.includes(c.id))),
-        );
-        if (allSiblingsFull) {
-          const desc = new Set<string>();
-          for (const s of l1.children) {
-            desc.add(s.id);
-            for (const c of s.children) desc.add(c.id);
-          }
-          return [...next.filter((x) => x !== l1.id && !desc.has(x)), l1.id];
-        }
       }
       return next;
     });
@@ -704,37 +637,37 @@ export function CatalogGrid({
       )}
 
       {catalog.totalPages > 1 && (
-        <nav className={styles.pagination} aria-label="Pagination">
-          {catalog.page > 1 ? (
-            <Link
-              href={href({ page: catalog.page - 1 })}
-              prefetch={false}
-              className={styles.pageBtn}
-              aria-label="Previous page"
-            >
-              <ChevronLeft size={16} strokeWidth={1.6} aria-hidden="true" />
-              <span className={styles.pageBtnText}>Previous</span>
-            </Link>
-          ) : (
-            <span
-              className={`${styles.pageBtn} ${styles.pageBtnDisabled}`}
-              aria-disabled="true"
-              aria-label="Previous page"
-            >
-              <ChevronLeft size={16} strokeWidth={1.6} aria-hidden="true" />
-              <span className={styles.pageBtnText}>Previous</span>
-            </span>
-          )}
+        <nav className={styles.paginationWrap} aria-label="Pagination" ref={jumpRef}>
+          <div className={styles.pagination}>
+            {catalog.page > 1 ? (
+              <Link
+                href={href({ page: catalog.page - 1 })}
+                prefetch={false}
+                className={styles.pageBtn}
+                aria-label="Previous page"
+              >
+                <ChevronLeft size={16} strokeWidth={1.6} aria-hidden="true" />
+                <span className={styles.pageBtnText}>Previous</span>
+              </Link>
+            ) : (
+              <span
+                className={`${styles.pageBtn} ${styles.pageBtnDisabled}`}
+                aria-disabled="true"
+                aria-label="Previous page"
+              >
+                <ChevronLeft size={16} strokeWidth={1.6} aria-hidden="true" />
+                <span className={styles.pageBtnText}>Previous</span>
+              </span>
+            )}
 
-          <div className={styles.pagePicker} ref={jumpRef}>
             <button
               type="button"
               className={styles.pagePickerTrigger}
               aria-expanded={jumpOpen}
-              aria-haspopup="dialog"
               onClick={() => {
-                setJumpValue(String(catalog.page));
-                setJumpError(null);
+                if (!jumpOpen) {
+                  setActivePageRange(Math.floor((catalog.page - 1) / PAGE_RANGE_SIZE));
+                }
                 setJumpOpen((v) => !v);
               }}
             >
@@ -749,71 +682,71 @@ export function CatalogGrid({
               />
             </button>
 
-            {jumpOpen && (
-              <div role="dialog" aria-label="Jump to page" className={styles.jumpPopover}>
-                <form
-                  className={styles.jumpForm}
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const trimmed = jumpValue.trim();
-                    if (!/^\d+$/.test(trimmed)) {
-                      setJumpError(`Enter 1–${catalog.totalPages}`);
-                      return;
-                    }
-                    const target = Number(trimmed);
-                    if (!Number.isInteger(target) || target < 1 || target > catalog.totalPages) {
-                      setJumpError(`Enter 1–${catalog.totalPages}`);
-                      return;
-                    }
-                    setJumpOpen(false);
-                    setJumpError(null);
-                    if (target !== catalog.page) {
-                      router.push(href({ page: target }));
-                    }
-                  }}
-                >
-                  <input
-                    ref={jumpInputRef}
-                    type="text"
-                    inputMode="numeric"
-                    pattern="[0-9]*"
-                    aria-label="Page number"
-                    value={jumpValue}
-                    onChange={(e) => {
-                      setJumpValue(e.target.value);
-                      if (jumpError) setJumpError(null);
-                    }}
-                  />
-                  <button type="submit">Go</button>
-                </form>
-                {jumpError && (
-                  <p className={styles.jumpError} role="alert">
-                    {jumpError}
-                  </p>
-                )}
-              </div>
+            {catalog.page < catalog.totalPages ? (
+              <Link
+                href={href({ page: catalog.page + 1 })}
+                prefetch={false}
+                className={styles.pageBtn}
+                aria-label="Next page"
+              >
+                <span className={styles.pageBtnText}>Next</span>
+                <ChevronRight size={16} strokeWidth={1.6} aria-hidden="true" />
+              </Link>
+            ) : (
+              <span
+                className={`${styles.pageBtn} ${styles.pageBtnDisabled}`}
+                aria-disabled="true"
+                aria-label="Next page"
+              >
+                <span className={styles.pageBtnText}>Next</span>
+                <ChevronRight size={16} strokeWidth={1.6} aria-hidden="true" />
+              </span>
             )}
           </div>
 
-          {catalog.page < catalog.totalPages ? (
-            <Link
-              href={href({ page: catalog.page + 1 })}
-              prefetch={false}
-              className={styles.pageBtn}
-              aria-label="Next page"
-            >
-              <span className={styles.pageBtnText}>Next</span>
-              <ChevronRight size={16} strokeWidth={1.6} aria-hidden="true" />
-            </Link>
-          ) : (
-            <span
-              className={`${styles.pageBtn} ${styles.pageBtnDisabled}`}
-              aria-disabled="true"
-              aria-label="Next page"
-            >
-              <span className={styles.pageBtnText}>Next</span>
-              <ChevronRight size={16} strokeWidth={1.6} aria-hidden="true" />
-            </span>
+          {jumpOpen && (
+            <div className={styles.pageSelectorPanel} role="region" aria-label="Select page">
+              <div className={styles.pageSelectorTitle}>Select page</div>
+
+              {pageRanges.length > 1 && (
+                <div className={styles.pageRangeList} role="tablist" aria-label="Page ranges">
+                  {pageRanges.map((r, idx) => (
+                    <button
+                      key={r.start}
+                      type="button"
+                      role="tab"
+                      aria-selected={idx === safeRangeIdx}
+                      className={`${styles.pageRangeBtn} ${idx === safeRangeIdx ? styles.pageRangeBtnActive : ""}`}
+                      onClick={() => setActivePageRange(idx)}
+                    >
+                      {r.start}–{r.end}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className={styles.pageNumberGrid}>
+                {visiblePageNumbers.map((num) => {
+                  const isCurrent = num === catalog.page;
+                  return (
+                    <button
+                      key={num}
+                      type="button"
+                      aria-current={isCurrent ? "page" : undefined}
+                      className={`${styles.pageNumBtn} ${isCurrent ? styles.pageNumBtnActive : ""}`}
+                      onClick={() => {
+                        setJumpOpen(false);
+                        if (!isCurrent) {
+                          router.push(href({ page: num }));
+                        }
+                      }}
+                    >
+                      {num}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           )}
         </nav>
       )}
@@ -879,7 +812,7 @@ export function CatalogGrid({
               {panel === "category" && (
                 <>
                   {showTypeControl ? (
-                    /* Catalogue (3-box mode): L1 categories + Coming Soon Fragrances */
+                    /* Catalogue & New Arrivals (3-box mode): L1 categories */
                     <>
                       <button
                         type="button"
@@ -888,7 +821,7 @@ export function CatalogGrid({
                         className={`${styles.optionRow} ${draft.length === 0 ? styles.optionSelected : ""}`}
                         onClick={() => setDraft([])}
                       >
-                        <span>All Categories</span>
+                        <span>{onlyNew ? "All New Arrivals" : "All Categories"}</span>
                         <span className={`${styles.checkBox} ${draft.length === 0 ? styles.checkBoxSelected : ""}`} aria-hidden="true">
                           {draft.length === 0 && <Check size={12} strokeWidth={2.3} />}
                         </span>
@@ -913,76 +846,17 @@ export function CatalogGrid({
                         );
                       })}
 
-                      <div className={styles.comingSoonRow} aria-disabled="true">
-                        <span>Fragrances</span>
-                        <span className={styles.comingSoonTag}>Coming Soon</span>
-                      </div>
+                      {!onlyNew && (
+                        <div className={styles.comingSoonRow} aria-disabled="true">
+                          <span>Fragrances</span>
+                          <span className={styles.comingSoonTag}>Coming Soon</span>
+                        </div>
+                      )}
                     </>
-                  ) : isScoped ? (
-                    /* Dedicated category pages (Clothing, Shoes, Bags, Watches, Accessories, Fragrances): grouped L2 + L3 in ONE panel */
-                    isFragrances && categoryOptions.length === 0 ? (
-                      <p className={styles.emptyOptions}>Fragrances collection is coming soon.</p>
-                    ) : (
-                      <>
-                        <button
-                          type="button"
-                          role="option"
-                          aria-selected={draft.length === 0}
-                          className={`${styles.optionRow} ${draft.length === 0 ? styles.optionSelected : ""}`}
-                          onClick={() => setDraft([])}
-                        >
-                          <span>All {categoryDisplayLabel(category)}</span>
-                          <span className={`${styles.checkBox} ${draft.length === 0 ? styles.checkBoxSelected : ""}`} aria-hidden="true">
-                            {draft.length === 0 && <Check size={12} strokeWidth={2.3} />}
-                          </span>
-                        </button>
-
-                        {categoryOptions.map((l2) => {
-                          const full = isL2Full(l2);
-                          const partial = isL2Partial(l2);
-                          return (
-                            <div key={l2.id} className={styles.optionGroup}>
-                              <button
-                                type="button"
-                                role="option"
-                                aria-selected={full}
-                                className={`${styles.optionRow} ${styles.optionRowL2} ${full ? styles.optionSelected : partial ? styles.optionHasSelection : ""}`}
-                                onClick={() => toggleGroupedL2(l2)}
-                              >
-                                <span>{l2.name}</span>
-                                <span
-                                  className={`${styles.checkBox} ${full ? styles.checkBoxSelected : partial ? styles.checkBoxPartial : ""}`}
-                                  aria-hidden="true"
-                                >
-                                  {full ? <Check size={12} strokeWidth={2.3} /> : partial ? <Minus size={12} strokeWidth={2.3} /> : null}
-                                </span>
-                              </button>
-
-                              {l2.children.map((l3) => {
-                                const selected = full || draft.includes(l3.id);
-                                return (
-                                  <button
-                                    key={l3.id}
-                                    type="button"
-                                    role="option"
-                                    aria-selected={selected}
-                                    className={`${styles.optionRow} ${styles.optionRowL3} ${selected ? styles.optionSelected : ""}`}
-                                    onClick={() => toggleGroupedL3(l3.id, l2)}
-                                  >
-                                    <span>{l3.name}</span>
-                                    <span className={`${styles.checkBox} ${selected ? styles.checkBoxSelected : ""}`} aria-hidden="true">
-                                      {selected && <Check size={12} strokeWidth={2.3} />}
-                                    </span>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          );
-                        })}
-                      </>
-                    )
+                  ) : isFragrances && categoryOptions.length === 0 ? (
+                    <p className={styles.emptyOptions}>Fragrances collection is coming soon.</p>
                   ) : (
-                    /* New Arrivals (2-box mode): grouped L1 -> L2 -> L3 within onlyNew scope */
+                    /* Dedicated category pages (2-box mode): grouped L2 + L3 in ONE panel */
                     <>
                       <button
                         type="button"
@@ -991,73 +865,49 @@ export function CatalogGrid({
                         className={`${styles.optionRow} ${draft.length === 0 ? styles.optionSelected : ""}`}
                         onClick={() => setDraft([])}
                       >
-                        <span>All New Arrivals</span>
+                        <span>All {categoryDisplayLabel(category)}</span>
                         <span className={`${styles.checkBox} ${draft.length === 0 ? styles.checkBoxSelected : ""}`} aria-hidden="true">
                           {draft.length === 0 && <Check size={12} strokeWidth={2.3} />}
                         </span>
                       </button>
 
-                      {taxonomyTree.map((l1) => {
-                        const l1Full = isL1Full(l1);
-                        const l1Partial = isL1Partial(l1);
+                      {categoryOptions.map((l2) => {
+                        const full = isL2Full(l2);
+                        const partial = isL2Partial(l2);
                         return (
-                          <div key={l1.id} className={styles.optionGroup}>
+                          <div key={l2.id} className={styles.optionGroup}>
                             <button
                               type="button"
                               role="option"
-                              aria-selected={l1Full}
-                              className={`${styles.optionRow} ${styles.optionRowL1} ${l1Full ? styles.optionSelected : l1Partial ? styles.optionHasSelection : ""}`}
-                              onClick={() => toggleGroupedL1(l1)}
+                              aria-selected={full}
+                              className={`${styles.optionRow} ${styles.optionRowL2} ${full ? styles.optionSelected : partial ? styles.optionHasSelection : ""}`}
+                              onClick={() => toggleGroupedL2(l2)}
                             >
-                              <span>{l1.name}</span>
+                              <span>{l2.name}</span>
                               <span
-                                className={`${styles.checkBox} ${l1Full ? styles.checkBoxSelected : l1Partial ? styles.checkBoxPartial : ""}`}
+                                className={`${styles.checkBox} ${full ? styles.checkBoxSelected : partial ? styles.checkBoxPartial : ""}`}
                                 aria-hidden="true"
                               >
-                                {l1Full ? <Check size={12} strokeWidth={2.3} /> : l1Partial ? <Minus size={12} strokeWidth={2.3} /> : null}
+                                {full ? <Check size={12} strokeWidth={2.3} /> : partial ? <Minus size={12} strokeWidth={2.3} /> : null}
                               </span>
                             </button>
 
-                            {l1.children.map((l2) => {
-                              const l2Full = isL2Full(l2, l1);
-                              const l2Partial = isL2Partial(l2, l1);
+                            {l2.children.map((l3) => {
+                              const selected = full || draft.includes(l3.id);
                               return (
-                                <div key={l2.id} className={styles.optionGroup}>
-                                  <button
-                                    type="button"
-                                    role="option"
-                                    aria-selected={l2Full}
-                                    className={`${styles.optionRow} ${styles.optionRowNewL2} ${l2Full ? styles.optionSelected : l2Partial ? styles.optionHasSelection : ""}`}
-                                    onClick={() => toggleGroupedL2(l2, l1)}
-                                  >
-                                    <span>{l2.name}</span>
-                                    <span
-                                      className={`${styles.checkBox} ${l2Full ? styles.checkBoxSelected : l2Partial ? styles.checkBoxPartial : ""}`}
-                                      aria-hidden="true"
-                                    >
-                                      {l2Full ? <Check size={12} strokeWidth={2.3} /> : l2Partial ? <Minus size={12} strokeWidth={2.3} /> : null}
-                                    </span>
-                                  </button>
-
-                                  {l2.children.map((l3) => {
-                                    const l3Selected = l2Full || draft.includes(l3.id);
-                                    return (
-                                      <button
-                                        key={l3.id}
-                                        type="button"
-                                        role="option"
-                                        aria-selected={l3Selected}
-                                        className={`${styles.optionRow} ${styles.optionRowNewL3} ${l3Selected ? styles.optionSelected : ""}`}
-                                        onClick={() => toggleGroupedL3(l3.id, l2, l1)}
-                                      >
-                                        <span>{l3.name}</span>
-                                        <span className={`${styles.checkBox} ${l3Selected ? styles.checkBoxSelected : ""}`} aria-hidden="true">
-                                          {l3Selected && <Check size={12} strokeWidth={2.3} />}
-                                        </span>
-                                      </button>
-                                    );
-                                  })}
-                                </div>
+                                <button
+                                  key={l3.id}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={selected}
+                                  className={`${styles.optionRow} ${styles.optionRowL3} ${selected ? styles.optionSelected : ""}`}
+                                  onClick={() => toggleGroupedL3(l3.id, l2)}
+                                >
+                                  <span>{l3.name}</span>
+                                  <span className={`${styles.checkBox} ${selected ? styles.checkBoxSelected : ""}`} aria-hidden="true">
+                                    {selected && <Check size={12} strokeWidth={2.3} />}
+                                  </span>
+                                </button>
                               );
                             })}
                           </div>
