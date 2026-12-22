@@ -266,7 +266,7 @@ const BAG_SUBCATEGORY_ORDER = [
 //   - Individual product & related endpoints (`/product/:id`, `/related`) use static `CACHE_SCHEMA_VERSION`
 //     so publishing a new product NEVER wipes the cache of 8,127 unchanged products; only the modified
 //     product's own cache keys are explicitly evicted.
-const CACHE_SCHEMA_VERSION = "v314";
+const CACHE_SCHEMA_VERSION = "v321";
 let cachedEpoch = `${CACHE_SCHEMA_VERSION}-0`;
 let cachedEpochCheckedAt = 0;
 const EPOCH_MEM_TTL_MS = 120_000;
@@ -275,6 +275,18 @@ const MEM_CACHE_MAX_ENTRIES = 1200;
 const STALE_IF_ERROR_GRACE_MS = 24 * 60 * 60 * 1000;
 const D1_CIRCUIT_COOLDOWN_MS = 30_000;
 let d1CircuitOpenUntil = 0;
+
+class BadRequestError extends Error {
+  status: number;
+  constructor(message: string, status = 400) {
+    super(message);
+    this.name = "BadRequestError";
+    this.status = status;
+  }
+}
+
+const MAX_LIST_FILTER_ITEMS = 25;
+const MAX_QUERY_BIND_PARAMS = 80;
 
 type MemCacheEntry = {
   body: string;
@@ -302,8 +314,12 @@ let globalStatsInFlight: Promise<GlobalStatsSnapshot> | null = null;
 const GLOBAL_STATS_MEM_TTL_MS = 120_000;
 
 function isD1OutageError(error: unknown): boolean {
+  if (error instanceof BadRequestError) return false;
   const msg = error instanceof Error ? error.message : String(error || "");
-  return /exceeded|daily limit|quota|D1_ERROR|database is locked|overloaded|temporarily unavailable|too many requests|503/i.test(msg);
+  // Strictly match real D1 quota / overload / transient availability outages.
+  // Do NOT match generic `D1_ERROR` (which includes SQL syntax / too many SQL variables / constraint errors).
+  if (/too many SQL variables|SQLITE_CONSTRAINT|SQLITE_ERROR|syntax error/i.test(msg)) return false;
+  return /exceeded|daily limit|quota|database is locked|overloaded|temporarily unavailable|too many requests|503|timed out|connection reset/i.test(msg);
 }
 
 function isD1CircuitOpen(now = Date.now()): boolean {
@@ -491,15 +507,26 @@ const IGNORED_CACHE_PARAMS = new Set([
   "_", "t", "ts", "timestamp", "random", "rand", "cb", "v", "cache",
 ]);
 
-// Only these business params are allowed into the normalized cache key for each
-// endpoint. Anything else (including the ignored set above) is dropped.
+// Only these business params are allowed into the normalized cache key AND SQL
+// builder for each endpoint (AUD-01). Anything else is ignored by BOTH layers.
 const ALLOWED_CACHE_PARAMS: Record<string, readonly string[]> = {
-  catalog: ["category", "subcategory", "taxonomy", "brand", "model", "search", "page", "pageSize", "categories", "subcategories", "brands", "sort"],
+  catalog: ["category", "subcategory", "taxonomy", "brand", "search", "page", "pageSize", "categories", "subcategories", "brands", "sort"],
   latest: ["category", "page", "pageSize"],
   filters: ["category", "subcategory", "taxonomy", "categories", "subcategories", "search"],
   related: ["code"],
   "sitemap-products": ["page", "pageSize", "meta"],
 };
+
+function sanitizeEndpointUrl(src: URL, endpoint: string): URL {
+  const cleanUrl = new URL(src.origin + src.pathname);
+  const allowed = ALLOWED_CACHE_PARAMS[endpoint] || [];
+  for (const name of allowed) {
+    const raw = src.searchParams.get(name);
+    if (raw == null || IGNORED_CACHE_PARAMS.has(name)) continue;
+    cleanUrl.searchParams.set(name, raw);
+  }
+  return cleanUrl;
+}
 
 function json(value: unknown, status = 200) {
   return new Response(JSON.stringify(value), {
@@ -695,11 +722,18 @@ async function serveCached(ctx: ExecutionCtx, opts: ServeCachedOptions): Promise
     const entry = await pending;
     return responseFromMemEntry(entry, isOwner ? "MISS" : "HIT-COALESCED", opts.endpoint, extra);
   } catch (error) {
-    if (isD1OutageError(error)) tripD1Circuit();
-    if (memHit && memHit.status === 200 && memHit.staleUntil > Date.now()) {
-      return responseFromMemEntry(memHit, "STALE-ON-ERROR", opts.endpoint, extra, "public, max-age=60, s-maxage=60");
+    if (error instanceof BadRequestError) {
+      return json({ error: error.message }, error.status);
     }
-    return serviceUnavailableResponse(opts.endpoint, extra);
+    if (isD1OutageError(error)) {
+      tripD1Circuit();
+      if (memHit && memHit.status === 200 && memHit.staleUntil > Date.now()) {
+        return responseFromMemEntry(memHit, "STALE-ON-ERROR", opts.endpoint, extra, "public, max-age=60, s-maxage=60");
+      }
+      return serviceUnavailableResponse(opts.endpoint, extra);
+    }
+    console.error(`[linmuse-worker] unexpected error in ${opts.endpoint}:`, error);
+    return json({ error: "Internal server error" }, 500);
   } finally {
     if (isOwner) inFlightRequests.delete(cacheKeyStr);
   }
@@ -870,16 +904,28 @@ type ParsedFilterSpec = {
 function addOptionalFilters(
   url: URL,
   query: QueryBuild,
-  options: { includeSearch?: boolean; includeCategory?: boolean } = {},
+  options: { includeSearch?: boolean; includeCategory?: boolean; latestOnly?: boolean } = {},
 ): ParsedFilterSpec {
   const includeCategory = options.includeCategory !== false;
+  const latestOnly = options.latestOnly === true;
   const category = clean(url.searchParams.get("category"));
-  const subcategory = clean(url.searchParams.get("subcategory"));
-  const brand = clean(url.searchParams.get("brand"));
-  const model = clean(url.searchParams.get("model"));
-  const rawSearch = options.includeSearch !== false ? sanitizeSearchInput(url.searchParams.get("search")) : "";
+  const subcategory = latestOnly ? "" : clean(url.searchParams.get("subcategory"));
+  const brand = latestOnly ? "" : clean(url.searchParams.get("brand"));
+  const model = "";
+  const rawSearch = !latestOnly && options.includeSearch !== false ? sanitizeSearchInput(url.searchParams.get("search")) : "";
 
-  const readList = (name: string) => parseJsonArray(url.searchParams.get(name)).filter((value): value is string => typeof value === "string" && value.length > 0).slice(0, 100);
+  const readList = (name: string) => {
+    if (latestOnly) return [];
+    const rawParam = url.searchParams.get(name);
+    if (rawParam && rawParam.length > 4000) {
+      throw new BadRequestError(`Filter parameter '${name}' is too large.`);
+    }
+    const items = parseJsonArray(rawParam).filter((value): value is string => typeof value === "string" && value.trim().length > 0);
+    if (items.length > MAX_LIST_FILTER_ITEMS) {
+      throw new BadRequestError(`Too many values in filter parameter '${name}' (max ${MAX_LIST_FILTER_ITEMS}).`);
+    }
+    return items;
+  };
   const rawTaxonomy = readList("taxonomy");
   const categories = readList("categories");
   const subcategories = readList("subcategories");
@@ -1015,6 +1061,10 @@ function addOptionalFilters(
       query.where.push("(product_code LIKE ? OR title LIKE ? OR brand LIKE ? OR model LIKE ?)");
       query.params.push(like, like, like, like);
     }
+  }
+
+  if (query.params.length > MAX_QUERY_BIND_PARAMS) {
+    throw new BadRequestError(`Too many filter parameters combined (max ${MAX_QUERY_BIND_PARAMS}).`);
   }
 
   return {
@@ -1430,10 +1480,11 @@ async function getCachedCount(
 }
 
 async function listProducts(ctx: ExecutionCtx, env: Env, url: URL, cacheVersion: string, options: { latest?: boolean } = {}) {
-  const page = positiveInt(url.searchParams.get("page"), 1, 100000);
-  const pageSize = positiveInt(url.searchParams.get("pageSize"), 24, 50);
+  const safeUrl = sanitizeEndpointUrl(url, options.latest ? "latest" : "catalog");
+  const page = positiveInt(safeUrl.searchParams.get("page"), 1, 100000);
+  const pageSize = positiveInt(safeUrl.searchParams.get("pageSize"), 24, 50);
   const query = baseWhere();
-  const spec = addOptionalFilters(url, query, { includeSearch: !options.latest });
+  const spec = addOptionalFilters(safeUrl, query, { includeSearch: !options.latest, latestOnly: Boolean(options.latest) });
 
   if (spec.impossible) {
     return jsonCached({ products: [], total: 0, page: 1, pageSize, totalPages: 1 }, options.latest ? CACHE_LATEST : CACHE_CATALOG);
@@ -1993,9 +2044,10 @@ async function filters(env: Env, url: URL, cacheVersion: string) {
   const categories = legacyCategoriesFromTaxonomyCounts(taxonomyCounts);
 
   const brandQuery = baseWhere();
-  const brandUrl = new URL(url);
+  const brandUrl = sanitizeEndpointUrl(url, "filters");
   brandUrl.searchParams.delete("brand");
   brandUrl.searchParams.delete("brands");
+  brandUrl.searchParams.delete("model");
   const spec = addOptionalFilters(brandUrl, brandQuery);
 
   let cleanBrands: Array<{ value: string; count: number }>;
@@ -2394,10 +2446,12 @@ async function handleInternalPublish(request: Request, env: Env, ctx: ExecutionC
       if (!existing && !code.startsWith("LM-TST-")) {
         return json({ error: "Draft product not found" }, 404);
       }
+      // Atomic published-product protection on all 3 tables (AUD-22 TOCTOU fix):
+      // delete `products` first only when not published/active, and guard child/identity tables with NOT EXISTS.
       const stmts = [
-        env.DB.prepare("DELETE FROM product_seo_content WHERE product_code = ?").bind(code),
         env.DB.prepare("DELETE FROM products WHERE product_code = ? AND COALESCE(status, '') <> 'published' AND COALESCE(is_active, 0) = 0").bind(code),
-        env.DB.prepare("DELETE FROM publish_identities WHERE product_code = ?").bind(code),
+        env.DB.prepare("DELETE FROM product_seo_content WHERE product_code = ? AND NOT EXISTS (SELECT 1 FROM products WHERE product_code = ? AND (status = 'published' OR is_active = 1))").bind(code, code),
+        env.DB.prepare("DELETE FROM publish_identities WHERE product_code = ? AND NOT EXISTS (SELECT 1 FROM products WHERE product_code = ? AND (status = 'published' OR is_active = 1))").bind(code, code),
       ];
       if (env.DB.batch) await env.DB.batch(stmts);
       else for (const s of stmts) await s.run?.();
@@ -2805,11 +2859,15 @@ const catalogApiWorker = {
 
       return json({ error: "Not found" }, 404);
     } catch (error) {
+      if (error instanceof BadRequestError) {
+        return json({ error: error.message }, error.status);
+      }
       if (isD1OutageError(error)) {
         tripD1Circuit();
         return serviceUnavailableResponse(pathname);
       }
-      return json({ error: error instanceof Error ? error.message : "Internal error" }, 500);
+      console.error(`[linmuse-worker] unhandled error on ${pathname}:`, error);
+      return json({ error: "Internal server error" }, 500);
     }
   },
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionCtx): Promise<void> {

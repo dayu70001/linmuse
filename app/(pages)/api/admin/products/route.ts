@@ -1,5 +1,5 @@
-import fs from "node:fs";
 import { NextResponse } from "next/server";
+import { verifyAdminRequest } from "@/lib/adminAuth";
 
 export const runtime = "nodejs";
 
@@ -21,34 +21,12 @@ type TableColumn = {
   name: string;
 };
 
-const DB_NAME = "linmuse-products-staging";
-
-function authorized(req: Request): boolean {
-  const token = process.env.ADMIN_TOKEN;
-  if (!token) return false;
-  const header = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
-  return header === token;
-}
-
 function cleanCode(value: unknown) {
   return String(value || "").trim().toUpperCase();
 }
 
 function isValidProductCode(value: string) {
   return /^LM-[A-Z]{3}-\d{4,}$/.test(value);
-}
-
-function readStagingDatabaseId() {
-  const cwd = typeof process.cwd === "function" ? process.cwd() : "";
-  if (!cwd) return "";
-  const file = `${cwd}/workers/catalog-api/wrangler.staging.toml`;
-  try {
-    const text = fs.readFileSync(file, "utf8");
-    const match = text.match(/database_id\s*=\s*"([^"]+)"/);
-    return match?.[1] || "";
-  } catch {
-    return "";
-  }
 }
 
 function d1Config() {
@@ -64,7 +42,7 @@ function d1Config() {
       process.env.CLOUDFLARE_D1_DATABASE_ID ||
       process.env.D1_DATABASE_ID ||
       process.env.LINMUSE_D1_DATABASE_ID ||
-      readStagingDatabaseId(),
+      "",
   };
 }
 
@@ -91,8 +69,7 @@ async function runD1Query<T>(sql: string, params: unknown[] = []) {
     | null;
 
   if (!response.ok || !payload?.success) {
-    const message = payload?.errors?.map((item) => item.message).filter(Boolean).join("; ") || `HTTP ${response.status}`;
-    throw new Error(`D1 ${DB_NAME} query failed: ${message}`);
+    throw new Error(`Admin D1 query failed (HTTP ${response.status})`);
   }
   return payload.result?.[0]?.results || [];
 }
@@ -153,8 +130,9 @@ async function findProduct(productCode: string) {
 }
 
 export async function GET(req: Request) {
-  if (!authorized(req)) {
-    return NextResponse.json({ error: "管理员 Token 错误或未设置" }, { status: 401 });
+  const auth = verifyAdminRequest(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error }, { status: auth.status, headers: { "Cache-Control": "no-store" } });
   }
   const url = new URL(req.url);
   const productCode = cleanCode(url.searchParams.get("product_code"));
@@ -165,15 +143,16 @@ export async function GET(req: Request) {
   try {
     const product = await findProduct(productCode);
     if (!product) return NextResponse.json({ error: "Product not found" }, { status: 404 });
-    return NextResponse.json({ ok: true, product });
-  } catch (error) {
-    return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 502 });
+    return NextResponse.json({ ok: true, product }, { headers: { "Cache-Control": "no-store" } });
+  } catch {
+    return NextResponse.json({ error: "Admin product lookup failed." }, { status: 502, headers: { "Cache-Control": "no-store" } });
   }
 }
 
 export async function POST(req: Request) {
-  if (!authorized(req)) {
-    return NextResponse.json({ error: "管理员 Token 错误或未设置" }, { status: 401 });
+  const auth = verifyAdminRequest(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error }, { status: auth.status, headers: { "Cache-Control": "no-store" } });
   }
   let body: { product_code?: string; action?: string };
   try {
@@ -221,8 +200,8 @@ export async function POST(req: Request) {
     if (!confirmed) {
       return NextResponse.json({ error: "Hide was not confirmed after update.", before, product }, { status: 502 });
     }
-    return NextResponse.json({ ok: true, before, product, confirmed });
-  } catch (error) {
-    return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 502 });
+    return NextResponse.json({ ok: true, before, product, confirmed }, { headers: { "Cache-Control": "no-store" } });
+  } catch {
+    return NextResponse.json({ error: "Admin product update failed." }, { status: 502, headers: { "Cache-Control": "no-store" } });
   }
 }

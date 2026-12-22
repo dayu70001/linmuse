@@ -1,6 +1,14 @@
-import type { ReactNode } from "react";
-import { AdminShell } from "./AdminShell";
+import type { Metadata } from "next";
+import { notFound } from "next/navigation";
 
-export default function AdminLayout({ children }: { children: ReactNode }) {
-  return <AdminShell>{children}</AdminShell>;
+export const metadata: Metadata = {
+  robots: {
+    index: false,
+    follow: false,
+  },
+};
+
+// Legacy Supabase admin routes have been retired (AUD-04 / AUD-22).
+export default function AdminLayout() {
+  notFound();
 }

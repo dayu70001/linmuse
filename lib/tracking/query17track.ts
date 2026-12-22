@@ -2,7 +2,7 @@ import { detectCarrier } from "@/lib/tracking/detectCarrier";
 import { cleanText, normalizeEvent, normalizeStatus, sortHistoryDesc } from "@/lib/tracking/formatTracking";
 import type { TrackingEvent, TrackingSourceResult } from "@/lib/tracking/types";
 
-const TIMEOUT_MS = 12000;
+const TIMEOUT_MS = 6000;
 const DEFAULT_BASE_URL = "https://api.17track.net/track/v2.2";
 
 async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number) {

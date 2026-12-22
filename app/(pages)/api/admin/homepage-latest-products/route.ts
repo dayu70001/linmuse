@@ -1,22 +1,25 @@
 import { NextResponse } from "next/server";
+import { verifyAdminRequest } from "@/lib/adminAuth";
 import { HOME_FEATURED_SLOTS, SETTINGS_R2_KEY } from "@/lib/homepageSettings";
 import { getCatalogProducts } from "@/lib/products";
 import { getR2Json, uploadJsonToR2 } from "@/lib/r2Upload";
-
-function authorized(req: Request): boolean {
-  const token = process.env.ADMIN_TOKEN;
-  if (!token) return false;
-  const header = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
-  return header === token;
-}
 
 function newestTime(product: { imported_at?: string | null; created_at?: string | null }) {
   return Date.parse(product.imported_at || product.created_at || "") || 0;
 }
 
-export async function GET(req: Request) {
-  if (!authorized(req)) {
-    return NextResponse.json({ error: "管理员 Token 错误或未设置" }, { status: 401 });
+// GET must never mutate R2 state (AUD-04 / AUD-22). Use POST for sync writes.
+export async function GET() {
+  return NextResponse.json(
+    { error: "Method not allowed. Use POST to refresh featured products." },
+    { status: 405, headers: { Allow: "POST", "Cache-Control": "no-store" } },
+  );
+}
+
+export async function POST(req: Request) {
+  const auth = verifyAdminRequest(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error }, { status: auth.status, headers: { "Cache-Control": "no-store" } });
   }
 
   const latest: Record<string, string> = {};
@@ -48,5 +51,5 @@ export async function GET(req: Request) {
   const existing = (await getR2Json<Record<string, unknown>>(SETTINGS_R2_KEY)) ?? {};
   await uploadJsonToR2(SETTINGS_R2_KEY, { ...existing, ...latest });
 
-  return NextResponse.json({ ok: true, latest, products });
+  return NextResponse.json({ ok: true, latest, products }, { headers: { "Cache-Control": "no-store" } });
 }

@@ -27,8 +27,8 @@ export type TrackingResult = {
 export type TrackingFailure = {
   tracking_number: string;
   found: false;
-  source: "hualei,zxd,17track";
-  errors: {
+  source: "tracking" | "hualei,zxd,17track";
+  errors?: {
     hualei?: string;
     zxd?: string;
     track17?: string;

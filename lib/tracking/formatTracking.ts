@@ -127,7 +127,7 @@ export function normalizeTrackingResultToEnglish<T extends TrackingResult | Trac
 
   return {
     ...result,
-    status: formatTrackingStatus(normalizeStatus(result.status)),
+    status: normalizeStatus(result.status),
     latest_update: latestUpdate,
     history,
   } as T;

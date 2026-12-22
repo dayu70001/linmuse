@@ -2,6 +2,7 @@
 // Auth: ADMIN_TOKEN only. No Supabase.
 
 import { NextResponse } from "next/server";
+import { detectRasterImageType, verifyAdminRequest } from "@/lib/adminAuth";
 import {
   ALLOWED_R2_KEYS,
   R2_KEY_TO_SETTINGS_KEY,
@@ -9,16 +10,13 @@ import {
 } from "@/lib/homepageSettings";
 import { getR2Json, uploadJsonToR2, uploadToR2 } from "@/lib/r2Upload";
 
-function authorized(req: Request): boolean {
-  const token = process.env.ADMIN_TOKEN;
-  if (!token) return false;
-  const header = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
-  return header === token;
-}
+const ALLOWED_RASTER_MIMES = new Set(["image/webp", "image/jpeg", "image/png"]);
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 
 export async function POST(req: Request) {
-  if (!authorized(req)) {
-    return NextResponse.json({ error: "管理员 Token 错误或未设置" }, { status: 401 });
+  const auth = verifyAdminRequest(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error }, { status: auth.status, headers: { "Cache-Control": "no-store" } });
   }
 
   let formData: FormData;
@@ -32,21 +30,30 @@ export async function POST(req: Request) {
   if (!r2Key)                                         return NextResponse.json({ error: "Missing r2key" },              { status: 400 });
   if (!ALLOWED_R2_KEYS.has(r2Key) && !isFeedbackGalleryKey) return NextResponse.json({ error: `r2key not allowed: ${r2Key}` },{ status: 400 });
   if (!file || file.size === 0)    return NextResponse.json({ error: "Missing or empty file" },      { status: 400 });
-  if (file.size > 8 * 1024 * 1024) return NextResponse.json({ error: "File too large (max 8 MB)" }, { status: 400 });
+  if (file.size > MAX_UPLOAD_BYTES) return NextResponse.json({ error: "File too large (max 5 MB)" }, { status: 400 });
 
-  const contentType = file.type || "image/webp";
-  if (!contentType.startsWith("image/")) {
-    return NextResponse.json({ error: "Only image files accepted" }, { status: 400 });
+  const declaredMime = (file.type || "").split(";")[0].trim().toLowerCase();
+  if (declaredMime && !ALLOWED_RASTER_MIMES.has(declaredMime)) {
+    return NextResponse.json({ error: "Only WebP, JPEG, and PNG raster images are allowed (SVG forbidden)" }, { status: 400 });
   }
 
   let arrayBuffer: ArrayBuffer;
   try { arrayBuffer = await file.arrayBuffer(); }
   catch { return NextResponse.json({ error: "Failed to read file data" }, { status: 400 }); }
 
-  // ── 1. Upload image ──────────────────────────────────────────────────────
+  if (arrayBuffer.byteLength === 0 || arrayBuffer.byteLength > MAX_UPLOAD_BYTES) {
+    return NextResponse.json({ error: "File size out of allowed bounds" }, { status: 400 });
+  }
+
+  const detected = detectRasterImageType(new Uint8Array(arrayBuffer));
+  if (!detected) {
+    return NextResponse.json({ error: "Unsupported or invalid image binary signature (expected WebP, JPEG, or PNG)" }, { status: 400 });
+  }
+
+  // ── 1. Upload image using verified binary MIME type (never trust client file.type) ──
   let imageUrl: string;
   try {
-    imageUrl = await uploadToR2(r2Key, arrayBuffer, contentType);
+    imageUrl = await uploadToR2(r2Key, arrayBuffer, detected.mime);
   } catch (err) {
     return NextResponse.json({ error: `Image upload failed: ${String(err)}` }, { status: 502 });
   }

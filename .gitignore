@@ -2,8 +2,13 @@ node_modules
 .next
 out
 dist
-.env*.local
+.env*
+!.env.example
+*.save
 /.local-data/
+/.tmp/
+.wrangler/
+workers/**/.wrangler/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
@@ -16,6 +21,7 @@ cloudflared.tgz
 .DS_Store
 tsconfig.tsbuildinfo
 upload_via_github_api.py
+*.backup-*
 scripts/*.backup-*.ts
 scripts/*.working-*.ts
 scripts/import_yupoo_catalog.py

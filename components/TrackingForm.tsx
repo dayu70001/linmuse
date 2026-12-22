@@ -58,7 +58,15 @@ export function TrackingForm() {
       if (response.ok) {
         setState({ status: "success", result: payload });
       } else {
-        setState({ status: "error", error: payload.error === "tracking_number_required" ? "Please enter a valid tracking number." : "Tracking lookup failed. Please try again." });
+        setState({
+          status: "error",
+          error:
+            payload.error === "tracking_number_required"
+              ? "Please enter a valid tracking number."
+              : payload.error === "rate_limited"
+                ? "Too many tracking requests. Please wait a moment and try again."
+                : "Tracking lookup failed. Please try again.",
+        });
       }
     } catch {
       setState({ status: "error", error: "Tracking lookup failed. Please try again." });
@@ -80,7 +88,7 @@ export function TrackingForm() {
       <p>No tracking updates are available for {result.tracking_number}. Check the number and try again later.</p>
     </section>}
     {result?.found && <section className={styles.result} aria-live="polite">
-      <h2>{statusLabels[result.status] || "Unknown"}</h2>
+      <h2>{statusLabels[result.status] || (typeof result.status === "string" && result.status.trim() ? result.status : "Unknown")}</h2>
       <p>{result.tracking_number}</p>
       <dl className={styles.resultMeta}>
         <div><dt>Source</dt><dd>{result.source}</dd></div>

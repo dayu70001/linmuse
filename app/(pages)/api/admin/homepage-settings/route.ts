@@ -3,39 +3,27 @@
 // Auth: ADMIN_TOKEN only. No Supabase.
 
 import { NextResponse } from "next/server";
+import { isSafeHttpOrRelativeUrl, verifyAdminRequest } from "@/lib/adminAuth";
 import { HOME_ALLOWED_KEYS, SETTINGS_R2_KEY, settingsPublicUrl, type ShippingProofFeedbackItem } from "@/lib/homepageSettings";
 import { getR2Json, uploadJsonToR2 } from "@/lib/r2Upload";
 
-function authorized(req: Request): boolean {
-  const token = process.env.ADMIN_TOKEN;
-  if (!token) return false;
-  const header = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
-  return header === token;
-}
-
-// ---------------------------------------------------------------------------
-// GET — always reads fresh from R2 (no CDN cache)
-// ---------------------------------------------------------------------------
-
 export async function GET(req: Request) {
-  if (!authorized(req)) {
-    return NextResponse.json({ error: "管理员 Token 错误或未设置" }, { status: 401 });
+  const auth = verifyAdminRequest(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error }, { status: auth.status, headers: { "Cache-Control": "no-store" } });
   }
 
   // getR2Json does a SigV4-signed GET directly to the R2 bucket endpoint
   const settings = await getR2Json<Record<string, string>>(SETTINGS_R2_KEY);
 
   // Return empty object (not an error) if JSON doesn't exist yet
-  return NextResponse.json({ settings: settings ?? {} });
+  return NextResponse.json({ settings: settings ?? {} }, { headers: { "Cache-Control": "no-store" } });
 }
 
-// ---------------------------------------------------------------------------
-// POST — merge provided keys into existing JSON and write back to R2
-// ---------------------------------------------------------------------------
-
 export async function POST(req: Request) {
-  if (!authorized(req)) {
-    return NextResponse.json({ error: "管理员 Token 错误或未设置" }, { status: 401 });
+  const auth = verifyAdminRequest(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error }, { status: auth.status, headers: { "Cache-Control": "no-store" } });
   }
 
   let body: unknown;
@@ -57,7 +45,7 @@ export async function POST(req: Request) {
           if (!item || typeof item !== "object") return null;
           const row = item as Record<string, unknown>;
           const url = typeof row.url === "string" ? row.url.trim() : "";
-          if (!url) return null;
+          if (!url || !isSafeHttpOrRelativeUrl(url)) return null;
           return {
             id: typeof row.id === "string" && row.id.trim() ? row.id.trim() : `feedback-${index + 1}`,
             url,
@@ -71,7 +59,11 @@ export async function POST(req: Request) {
         .sort((a, b) => a.order - b.order);
       continue;
     }
-    filtered[key] = String(value ?? "");
+    const strVal = String(value ?? "");
+    if ((key.includes("link") || key.includes("url") || key.includes("img")) && !isSafeHttpOrRelativeUrl(strVal)) {
+      return NextResponse.json({ error: `Invalid URL protocol for key: ${key}` }, { status: 400 });
+    }
+    filtered[key] = strVal;
   }
 
   if (Object.keys(filtered).length === 0) {

@@ -1,7 +1,7 @@
 import { cleanText, normalizeEvent, normalizeStatus, sortHistoryDesc, stripHtml } from "@/lib/tracking/formatTracking";
 import type { TrackingEvent, TrackingSourceResult } from "@/lib/tracking/types";
 
-const TIMEOUT_MS = 9000;
+const TIMEOUT_MS = 5000;
 
 type ParsedHualeiPayload = {
   carrier: string;

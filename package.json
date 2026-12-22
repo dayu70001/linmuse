@@ -15,22 +15,22 @@
     "import:products:supabase": "node --experimental-strip-types scripts/import-products-to-supabase.ts"
   },
   "dependencies": {
-    "lucide-react": "latest",
-    "next": "latest",
-    "react": "latest",
-    "react-dom": "latest"
+    "lucide-react": "^1.14.0",
+    "next": "^16.5.3",
+    "react": "^19.2.5",
+    "react-dom": "^19.2.5"
   },
   "devDependencies": {
-    "@types/node": "latest",
-    "@types/react": "latest",
-    "@types/react-dom": "latest",
+    "@types/node": "^25.6.0",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
     "autoprefixer": "^10.4.20",
     "eslint": "^9.39.5",
-    "eslint-config-next": "^16.2.4",
+    "eslint-config-next": "^16.5.3",
     "playwright": "^1.57.0",
-    "postcss": "^8.4.49",
+    "postcss": "^8.5.23",
     "tailwindcss": "^3.4.17",
     "tsx": "^4.21.0",
-    "typescript": "latest"
+    "typescript": "^6.0.3"
   }
 }
