@@ -152,7 +152,7 @@ export default async function ProductDetailPage({
     image: images,
     brand: {
       "@type": "Brand",
-      name: "LINMUSE",
+      name: isMeaningful(product.brand) ? product.brand : "LINMUSE",
     },
     url: canonical,
   };
@@ -176,7 +176,7 @@ export default async function ProductDetailPage({
         "@type": "ListItem",
         position: 3,
         name: displayCategory,
-        item: buildCanonical(`/catalog?category=${encodeURIComponent(tax.l1Id || product.category)}`),
+        item: buildCanonical(`/catalog?category=${encodeURIComponent(displayCategory)}`),
       },
       {
         "@type": "ListItem",

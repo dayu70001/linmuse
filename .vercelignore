@@ -4,6 +4,8 @@ node_modules/
 .vercel/cache/
 
 # local imports / scraping / downloaded products
+.local-data/
+.tmp/
 imports/
 tmp/
 logs/

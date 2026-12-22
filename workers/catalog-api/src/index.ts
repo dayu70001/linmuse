@@ -178,8 +178,6 @@ const DETAIL_FIELDS = [
   "is_active",
 ].join(", ");
 
-const SORT_SQL = "ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC";
-
 // product_seo_content columns the front-end short-card actually consumes.
 // product_seo_content is a SEPARATE table; the worker LEFT JOINs it onto
 // /product/:code so existing rows keep working when no SEO row exists yet.
@@ -241,18 +239,7 @@ const BAG_SUBCATEGORY_ALIASES: Record<string, string[]> = {
   Clutches: ["Clutches", "Clutch"],
 };
 
-const BAG_SUBCATEGORY_ORDER = [
-  "Handbags",
-  "Shoulder Bags",
-  "Crossbody Bags",
-  "Tote Bags",
-  "Travel Bags",
-  "Backpacks",
-  "Wallets & Cardholders",
-  "Clutches",
-];
-
-// Multi-layer cache architecture (V3.1.4):
+// Multi-layer cache architecture (V3.1.4 + V3.2.2/V3.2.3):
 // Cloudflare Cache API (`caches.default`) is a no-op on `*.workers.dev` subdomains.
 // We therefore layer:
 //   L1: Per-isolate bounded LRU Memory Cache with TTL + 24h stale-if-error grace
@@ -266,13 +253,15 @@ const BAG_SUBCATEGORY_ORDER = [
 //   - Individual product & related endpoints (`/product/:id`, `/related`) use static `CACHE_SCHEMA_VERSION`
 //     so publishing a new product NEVER wipes the cache of 8,127 unchanged products; only the modified
 //     product's own cache keys are explicitly evicted.
-const CACHE_SCHEMA_VERSION = "v322";
+const CACHE_SCHEMA_VERSION = "v323";
 let cachedEpoch = `${CACHE_SCHEMA_VERSION}-0`;
 let cachedProductEpoch = `${CACHE_SCHEMA_VERSION}-p0`;
 let cachedEpochCheckedAt = 0;
 const EPOCH_MEM_TTL_MS = 60_000;
 
 const MEM_CACHE_MAX_ENTRIES = 1200;
+const MEM_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+const MEM_CACHE_MAX_ENTRY_BYTES = 256 * 1024;
 const STALE_IF_ERROR_GRACE_MS = 24 * 60 * 60 * 1000;
 const D1_CIRCUIT_COOLDOWN_MS = 30_000;
 let d1CircuitOpenUntil = 0;
@@ -291,6 +280,7 @@ const MAX_QUERY_BIND_PARAMS = 80;
 
 type MemCacheEntry = {
   body: string;
+  byteSize: number;
   status: number;
   contentType: string;
   cacheControl: string;
@@ -299,6 +289,7 @@ type MemCacheEntry = {
 };
 
 const memCache = new Map<string, MemCacheEntry>();
+let memCacheBytes = 0;
 const inFlightRequests = new Map<string, Promise<MemCacheEntry>>();
 
 type GlobalStatsSnapshot = {
@@ -331,6 +322,13 @@ function tripD1Circuit(now = Date.now()): void {
   d1CircuitOpenUntil = now + D1_CIRCUIT_COOLDOWN_MS;
 }
 
+function memCacheDelete(key: string): void {
+  const existing = memCache.get(key);
+  if (!existing) return;
+  memCacheBytes = Math.max(0, memCacheBytes - existing.byteSize);
+  memCache.delete(key);
+}
+
 function memCacheGet(key: string): MemCacheEntry | undefined {
   const entry = memCache.get(key);
   if (!entry) return undefined;
@@ -340,19 +338,23 @@ function memCacheGet(key: string): MemCacheEntry | undefined {
   return entry;
 }
 
-function memCacheSet(key: string, entry: MemCacheEntry): void {
-  if (memCache.has(key)) memCache.delete(key);
-  memCache.set(key, entry);
-  while (memCache.size > MEM_CACHE_MAX_ENTRIES) {
+function memCacheSet(key: string, entry: Omit<MemCacheEntry, "byteSize">): void {
+  const byteSize = entry.body.length * 2;
+  if (byteSize > MEM_CACHE_MAX_ENTRY_BYTES) return;
+  memCacheDelete(key);
+  const stored: MemCacheEntry = { ...entry, byteSize };
+  memCache.set(key, stored);
+  memCacheBytes += byteSize;
+  while (memCache.size > MEM_CACHE_MAX_ENTRIES || memCacheBytes > MEM_CACHE_MAX_BYTES) {
     const oldest = memCache.keys().next().value;
     if (oldest === undefined) break;
-    memCache.delete(oldest);
+    memCacheDelete(oldest);
   }
 }
 
 function memCacheDeleteByPrefix(prefix: string): void {
-  for (const key of memCache.keys()) {
-    if (key.startsWith(prefix)) memCache.delete(key);
+  for (const key of [...memCache.keys()]) {
+    if (key.startsWith(prefix)) memCacheDelete(key);
   }
 }
 
@@ -367,9 +369,6 @@ function responseFromMemEntry(entry: MemCacheEntry, cacheStatus: string, endpoin
   const headers = new Headers({
     "content-type": entry.contentType || "application/json; charset=utf-8",
     "cache-control": overrideCacheControl ?? entry.cacheControl,
-    "access-control-allow-origin": "*",
-    "access-control-allow-methods": "GET, OPTIONS",
-    "access-control-allow-headers": "content-type",
     "x-linmuse-cache": cacheStatus,
     "x-linmuse-cache-endpoint": endpoint,
   });
@@ -382,9 +381,6 @@ function serviceUnavailableResponse(endpoint: string, extra: Record<string, stri
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",
     "retry-after": "60",
-    "access-control-allow-origin": "*",
-    "access-control-allow-methods": "GET, OPTIONS",
-    "access-control-allow-headers": "content-type",
     "x-linmuse-cache": "ERROR-503",
     "x-linmuse-cache-endpoint": endpoint,
   });
@@ -426,10 +422,6 @@ async function getCacheVersion(env: Env): Promise<string> {
   return (await refreshEpochs(env)).catalogEpoch;
 }
 
-async function getProductCacheVersion(env: Env): Promise<string> {
-  return (await refreshEpochs(env)).productEpoch;
-}
-
 function makeUniqueEpoch(prefix: string): string {
   const rand = crypto.randomUUID().replace(/-/g, "").slice(0, 6);
   return `${prefix}-${Date.now().toString(36)}-${rand}`;
@@ -441,16 +433,16 @@ function evictProductCache(ctx: ExecutionCtx, origin: string, product?: { slug?:
   if (product?.slug) {
     const slugKey = `${origin}/product/${encodeURIComponent(product.slug)}?_cv=${encodeURIComponent(epoch)}`;
     targets.push(slugKey);
-    memCache.delete(slugKey);
+    memCacheDelete(slugKey);
   }
   if (product?.product_code) {
     const codeKey = `${origin}/product/${encodeURIComponent(product.product_code)}?_cv=${encodeURIComponent(epoch)}`;
     const codeLowerKey = `${origin}/product/${encodeURIComponent(product.product_code.toLowerCase())}?_cv=${encodeURIComponent(epoch)}`;
     const relatedKey = `${origin}/related?code=${encodeURIComponent(product.product_code)}&_cv=${encodeURIComponent(epoch)}`;
     targets.push(codeKey, codeLowerKey, relatedKey);
-    memCache.delete(codeKey);
-    memCache.delete(codeLowerKey);
-    memCache.delete(relatedKey);
+    memCacheDelete(codeKey);
+    memCacheDelete(codeLowerKey);
+    memCacheDelete(relatedKey);
   }
   if (targets.length > 0) {
     ctx.waitUntil(Promise.allSettled(targets.map((target) => cache.delete(new Request(target, { method: "GET" })))));
@@ -581,9 +573,6 @@ function json(value: unknown, status = 200) {
     headers: {
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
-      "access-control-allow-origin": "*",
-      "access-control-allow-methods": "GET, OPTIONS",
-      "access-control-allow-headers": "content-type",
     },
   });
 }
@@ -594,9 +583,6 @@ function jsonCached(value: unknown, cacheControl: string, status = 200) {
     headers: {
       "content-type": "application/json; charset=utf-8",
       "cache-control": cacheControl,
-      "access-control-allow-origin": "*",
-      "access-control-allow-methods": "GET, OPTIONS",
-      "access-control-allow-headers": "content-type",
     },
   });
 }
@@ -704,13 +690,15 @@ async function serveCached(ctx: ExecutionCtx, opts: ServeCachedOptions): Promise
     const contentType = edgeHit.headers.get("content-type") || "application/json; charset=utf-8";
     if (edgeHit.status === 200 || (edgeHit.status === 404 && opts.notFoundCacheControl)) {
       const ttlMs = parseMaxAgeSeconds(cc, 300) * 1000;
+      const ageSec = Math.max(0, Number(edgeHit.headers.get("age") || 0) || 0);
+      const remainingMs = Math.max(5_000, ttlMs - ageSec * 1000);
       memCacheSet(cacheKeyStr, {
         body,
         status: edgeHit.status,
         contentType,
         cacheControl: cc,
-        freshUntil: now + ttlMs,
-        staleUntil: edgeHit.status === 200 ? now + Math.max(ttlMs, STALE_IF_ERROR_GRACE_MS) : now + ttlMs,
+        freshUntil: now + remainingMs,
+        staleUntil: edgeHit.status === 200 ? now + Math.max(remainingMs, STALE_IF_ERROR_GRACE_MS) : now + remainingMs,
       });
     }
     const headers = new Headers(edgeHit.headers);
@@ -745,6 +733,7 @@ async function serveCached(ctx: ExecutionCtx, opts: ServeCachedOptions): Promise
 
       const entry: MemCacheEntry = {
         body,
+        byteSize: body.length * 2,
         status: fresh.status,
         contentType,
         cacheControl: storeCacheControl || freshCacheControl || "no-store",
@@ -806,29 +795,18 @@ function isVisibleFilterValue(value: string | null | undefined) {
   return Boolean(text && !HIDDEN_FILTER_VALUES.has(text.toLowerCase()));
 }
 
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    throw new BadRequestError("Invalid URL encoding", 400);
+  }
+}
+
 function canonicalBrand(value: string | null | undefined) {
   const text = clean(value || "", 200);
   if (!isVisibleFilterValue(text)) return "";
   return BRAND_BY_ALIAS.get(taxonomyKey(text)) || text;
-}
-
-function brandFilterValues(value: string | null | undefined) {
-  const canonical = canonicalBrand(value);
-  if (!canonical) return [];
-  return Array.from(new Set([canonical, ...(BRAND_ALIASES[canonical] || [])].map((item) => clean(item, 200)).filter(Boolean)));
-}
-
-function canonicalSubcategory(category: string | null | undefined, value: string | null | undefined) {
-  const text = clean(value || "", 200);
-  if (!isVisibleFilterValue(text)) return "";
-  if (category !== "Bags") return text;
-  if (text.toLowerCase() === "bags") return "";
-
-  const key = taxonomyKey(text);
-  for (const [canonical, aliases] of Object.entries(BAG_SUBCATEGORY_ALIASES)) {
-    if (aliases.some((alias) => taxonomyKey(alias) === key)) return canonical;
-  }
-  return "";
 }
 
 function aggregateCanonicalCounts(rows: Array<{ value: string; count: number }>, canonicalize: (value: string) => string, order: string[] = []) {
@@ -885,17 +863,14 @@ const LEGACY_CATEGORY_BY_L1: Record<string, string> = {
   fragrances: "Fragrances",
 };
 
-function legacyCategoryForL1Id(l1Id: string): string {
-  return LEGACY_CATEGORY_BY_L1[l1Id] || l1Id;
-}
-
 function sanitizeSearchInput(value: string | null | undefined): string {
   const cleaned = clean(value || "", 120);
   if (!cleaned) return "";
-  // Strip pure wildcard/punctuation noise so invalid searches don't trigger expensive LIKE scans.
+  // Strip pure wildcard/punctuation noise and require >= 2 meaningful characters (AUD-28)
+  // so 1-char/wildcard junk cannot trigger full-table LIKE scans.
   const meaningful = cleaned.replace(/[%_*?.,;:'"`~!@#$^&()+={}[\]|\\/<>]+/g, " ").replace(/\s+/g, " ").trim();
-  if (!meaningful) return "";
-  return cleaned;
+  if (meaningful.length < 2) return "";
+  return meaningful;
 }
 
 const EXACT_LM_CODE_RE = /^LM-[A-Z]{2,5}-\d{3,12}$/i;
@@ -1240,8 +1215,9 @@ async function getGlobalStatsSnapshot(env: Env, catalogEpoch: string): Promise<G
     return memGlobalStats.snapshot;
   }
 
-  if (isD1CircuitOpen(now) && memGlobalStats) {
-    return memGlobalStats.snapshot;
+  if (isD1CircuitOpen(now)) {
+    if (memGlobalStats) return memGlobalStats.snapshot;
+    throw new Error("D1 circuit open: service temporarily unavailable");
   }
 
   if (globalStatsInFlight) return globalStatsInFlight;
@@ -1304,77 +1280,6 @@ type StatsProductTuple = {
   taxonomy_l3_id?: string | null;
   brand?: string | null;
 };
-
-function adjustCountRecord(map: Record<string, number>, key: string | null | undefined, delta: number): void {
-  if (!key) return;
-  const next = (map[key] || 0) + delta;
-  if (next <= 0) delete map[key];
-  else map[key] = next;
-}
-
-async function applyIncrementalStatsDelta(
-  env: Env,
-  previous: StatsProductTuple | null,
-  next: StatsProductTuple | null,
-  epoch: string,
-): Promise<void> {
-  const wasPublic = Boolean(previous && previous.status === "published" && Number(previous.is_active) === 1);
-  const isPublic = Boolean(next && next.status === "published" && Number(next.is_active) === 1);
-  if (!wasPublic && !isPublic) return;
-
-  // Read existing 1-row snapshot if present; if absent, skip (lazy rebuild will populate on next read).
-  let snapshot: GlobalStatsSnapshot | null = memGlobalStats?.snapshot
-    ? JSON.parse(JSON.stringify(memGlobalStats.snapshot)) as GlobalStatsSnapshot
-    : null;
-  if (!snapshot) {
-    try {
-      const row = await env.DB
-        .prepare("SELECT payload, epoch, updated_at FROM catalog_stats_cache WHERE stat_key = 'global_snapshot' LIMIT 1")
-        .first<{ payload?: string; epoch?: string; updated_at?: string }>();
-      if (row?.payload) {
-        snapshot = JSON.parse(row.payload) as GlobalStatsSnapshot;
-      }
-    } catch {
-      return;
-    }
-  }
-  if (!snapshot) return;
-
-  const applyTuple = (item: StatsProductTuple, delta: number) => {
-    snapshot!.totalPublished = Math.max(0, snapshot!.totalPublished + delta);
-    adjustCountRecord(snapshot!.taxonomyCounts, item.taxonomy_l1_id, delta);
-    adjustCountRecord(snapshot!.taxonomyCounts, item.taxonomy_l2_id, delta);
-    adjustCountRecord(snapshot!.taxonomyCounts, item.taxonomy_l3_id, delta);
-    const canon = canonicalBrand(item.brand);
-    if (canon) {
-      adjustCountRecord(snapshot!.brandCountsAll, canon, delta);
-      if (item.taxonomy_l1_id) {
-        const l1Bucket = snapshot!.brandCountsByL1[item.taxonomy_l1_id] || (snapshot!.brandCountsByL1[item.taxonomy_l1_id] = {});
-        adjustCountRecord(l1Bucket, canon, delta);
-      }
-    }
-  };
-
-  if (wasPublic && previous) applyTuple(previous, -1);
-  if (isPublic && next) applyTuple(next, +1);
-
-  const nowIso = new Date().toISOString();
-  snapshot.epoch = epoch;
-  snapshot.updatedAt = nowIso;
-
-  try {
-    await env.DB
-      .prepare(
-        "INSERT INTO catalog_stats_cache (stat_key, payload, epoch, updated_at) VALUES ('global_snapshot', ?, ?, ?) " +
-        "ON CONFLICT(stat_key) DO UPDATE SET payload = excluded.payload, epoch = excluded.epoch, updated_at = excluded.updated_at",
-      )
-      .bind(JSON.stringify(snapshot), epoch, nowIso)
-      .run?.();
-  } catch {
-    // Ignore if catalog_stats_cache absent in minimal mock.
-  }
-  memGlobalStats = { snapshot, checkedAt: Date.now() };
-}
 
 function resolveExactCountFromSnapshot(snapshot: GlobalStatsSnapshot, spec: ParsedFilterSpec): number | null {
   if (spec.impossible) return 0;
@@ -1480,9 +1385,16 @@ async function getCachedCount(
     }
   }
 
-  if (isD1CircuitOpen(now) && memHit && memHit.staleUntil > now) {
-    const parsed = JSON.parse(memHit.body) as { total?: number };
-    if (typeof parsed.total === "number") return parsed.total;
+  if (isD1CircuitOpen(now)) {
+    if (memHit && memHit.staleUntil > now) {
+      try {
+        const parsed = JSON.parse(memHit.body) as { total?: number };
+        if (typeof parsed.total === "number") return parsed.total;
+      } catch {
+        // ignore malformed cache entry
+      }
+    }
+    throw new Error("D1 circuit open: service temporarily unavailable");
   }
 
   // Singleflight for dynamic COUNT queries
@@ -1501,6 +1413,7 @@ async function getCachedCount(
       const ttlMs = parseMaxAgeSeconds(CACHE_COUNT, 600) * 1000;
       const entry: MemCacheEntry = {
         body,
+        byteSize: body.length * 2,
         status: 200,
         contentType: "application/json; charset=utf-8",
         cacheControl: CACHE_COUNT,
@@ -1522,8 +1435,12 @@ async function getCachedCount(
   } catch (error) {
     if (isD1OutageError(error)) tripD1Circuit();
     if (memHit && memHit.staleUntil > Date.now()) {
-      const parsed = JSON.parse(memHit.body) as { total?: number };
-      if (typeof parsed.total === "number") return parsed.total;
+      try {
+        const parsed = JSON.parse(memHit.body) as { total?: number };
+        if (typeof parsed.total === "number") return parsed.total;
+      } catch {
+        // ignore malformed cache entry
+      }
     }
     throw error;
   } finally {
@@ -1774,11 +1691,12 @@ async function hashClientIp(rawIp: string, env: Env): Promise<string> {
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function resolveTrustedClientIp(request: Request): string {
-  // Worker routes are authenticated via x-linmuse-service-token, so x-linmuse-client-ip
-  // can only be provided by the trusted Next.js server after reading platform headers.
-  const forwardedByServer = clean(request.headers.get(CLIENT_IP_HEADER), 64);
-  if (forwardedByServer) return forwardedByServer;
+function resolveTrustedClientIp(request: Request, env: Env): string {
+  // Worker routes are authenticated via x-linmuse-service-token; only trust x-linmuse-client-ip when auth is enforced (AUD-27).
+  if (isAuthEnforced(env)) {
+    const forwardedByServer = clean(request.headers.get(CLIENT_IP_HEADER), 64);
+    if (forwardedByServer) return forwardedByServer;
+  }
   const cfIp = clean(request.headers.get("cf-connecting-ip"), 64);
   if (cfIp) return cfIp;
   return "";
@@ -1810,8 +1728,9 @@ async function createSelection(request: Request, env: Env) {
   }
 
   // 2. Enforce atomic per-IP minute (5/min) and hour (30/hr) caps using a one-way hashed IP.
-  const clientIp = resolveTrustedClientIp(request);
-  if (clientIp) {
+  // Fall back to a shared "unknown-client" bucket when no IP header is present (AUD-27).
+  const clientIp = resolveTrustedClientIp(request, env) || "unknown-client";
+  {
     const ipHash = await hashClientIp(clientIp, env);
     const minuteStart = now - RATE_LIMIT_IP_MINUTE_WINDOW_MS;
     const hourStart = now - RATE_LIMIT_IP_HOUR_WINDOW_MS;
@@ -1913,11 +1832,11 @@ export async function cleanupExpiredSelections(env: Env, now = Date.now()) {
         `DELETE FROM shared_selections
          WHERE token IN (
            SELECT token FROM shared_selections
-           WHERE COALESCE(expires_at, created_at + ?) <= ?
+           WHERE expires_at <= ? OR (expires_at IS NULL AND created_at <= ?)
            LIMIT ?
          )`,
       )
-      .bind(SHARE_TTL_MS, now, CLEANUP_BATCH_SIZE);
+      .bind(now, now - SHARE_TTL_MS, CLEANUP_BATCH_SIZE);
     const res = stmt.run ? await stmt.run() : await stmt.all();
     const changes = Number((res as { meta?: { changes?: number } })?.meta?.changes || 0);
     deletedSelections += changes;
@@ -1959,6 +1878,20 @@ async function sitemapProducts(env: Env, url: URL, cacheVersion: string) {
 
   const page = positiveInt(url.searchParams.get("page"), 1, 100000);
   const offset = (page - 1) * pageSize;
+  // AUD-28: Clamp out-of-range sitemap page against precomputed snapshot (0 extra D1 rows read).
+  const snapshot = await getGlobalStatsSnapshot(env, cacheVersion);
+  if (offset >= snapshot.totalPublished) {
+    return jsonCached(
+      {
+        products: [],
+        page,
+        pageSize,
+        count: 0,
+        hasMore: false,
+      },
+      CACHE_SITEMAP_PRODUCTS,
+    );
+  }
   const rows = await env.DB
     .prepare(
       `SELECT
@@ -2003,7 +1936,7 @@ async function sitemapProducts(env: Env, url: URL, cacheVersion: string) {
 }
 
 async function getProduct(env: Env, slugOrCode: string) {
-  const key = clean(decodeURIComponent(slugOrCode), 160);
+  const key = clean(safeDecodeURIComponent(slugOrCode), 160);
   if (!key) return json({ error: "Missing product id" }, 400);
 
   // LEFT JOIN product_seo_content so existing rows still work when no SEO row exists.
@@ -2352,16 +2285,18 @@ async function handleInternalPublish(request: Request, env: Env, ctx: ExecutionC
 
     // 2. Check existing products table by source_fingerprint
     const existingByFp = await env.DB
-      .prepare("SELECT product_code, slug FROM products WHERE source_fingerprint = ? LIMIT 1")
+      .prepare("SELECT product_code, slug, taxonomy_l1_id FROM products WHERE source_fingerprint = ? LIMIT 1")
       .bind(sourceFingerprint)
-      .first<{ product_code: string; slug: string }>();
+      .first<{ product_code: string; slug: string; taxonomy_l1_id?: string | null }>();
     if (existingByFp) {
       const existing = await readInternalProduct(env, existingByFp.product_code);
+      const existingFolder =
+        (existingByFp.taxonomy_l1_id && L1_PUBLISH_CONFIG[existingByFp.taxonomy_l1_id]?.folder) || l1Cfg.folder;
       return json({
         id: existingByFp.product_code,
         productCode: existingByFp.product_code,
         slug: existingByFp.slug,
-        r2Folder: l1Cfg.folder,
+        r2Folder: existingFolder,
         sourceFingerprint,
         existing,
       });
@@ -2403,7 +2338,7 @@ async function handleInternalPublish(request: Request, env: Env, ctx: ExecutionC
     if (!env.PRODUCT_IMAGES) {
       return json({ error: "R2 PRODUCT_IMAGES binding is not configured" }, 503);
     }
-    const code = clean(decodeURIComponent(mediaMatch[1]), 64).toUpperCase();
+    const code = clean(safeDecodeURIComponent(mediaMatch[1]), 64).toUpperCase();
     if (!PUBLISH_CODE_RE.test(code)) {
       return json({ error: "Invalid product code" }, 400);
     }
@@ -2507,7 +2442,7 @@ async function handleInternalPublish(request: Request, env: Env, ctx: ExecutionC
   // Product routes: GET / PUT / DELETE /internal/v1/products/:code
   const prodMatch = /^\/internal\/v1\/products\/([^/]+)$/.exec(pathname);
   if (prodMatch) {
-    const code = clean(decodeURIComponent(prodMatch[1]), 64).toUpperCase();
+    const code = clean(safeDecodeURIComponent(prodMatch[1]), 64).toUpperCase();
 
     if (request.method === "GET") {
       if (!PUBLISH_CODE_RE.test(code)) {
@@ -2890,6 +2825,9 @@ const catalogApiWorker = {
       try {
         return await handleInternalPublish(request, env, ctx, url, pathname);
       } catch (error) {
+        if (error instanceof BadRequestError) {
+          return json({ error: error.message }, error.status);
+        }
         return json({ error: error instanceof Error ? error.message : "Internal publish error" }, 500);
       }
     }

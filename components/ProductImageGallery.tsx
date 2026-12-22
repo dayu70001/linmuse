@@ -47,7 +47,10 @@ export function ProductImageGallery({ images, title }: { images: string[]; title
       img.decoding = "async";
       (img as HTMLImageElement & { fetchPriority?: string }).fetchPriority = priority;
 
+      let settled = false;
       const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
         if (ok) {
           readyUrlsRef.current.add(url);
           decodedCacheRef.current.set(url, img);
