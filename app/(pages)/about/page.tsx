@@ -15,7 +15,7 @@ export default function AboutPage() {
       <h2>Save and share your selection</h2>
       <p>Use My Selection to keep track of items you wish to revisit. When you are ready, you can generate a single share link valid for 24 hours without creating an account.</p>
       <p>For questions about LINMUSE or items in the catalogue, please email <a href="mailto:support@linmuse.com">support@linmuse.com</a> or visit <Link href="/contact">Contact Us</Link>.</p>
-      <Link className={styles.primary} href="/catalog">Browse Catalogue</Link>
+      <Link className={styles.primary} href="/catalog" prefetch={false}>Browse Catalogue</Link>
     </section>
   </InformationPage>;
 }

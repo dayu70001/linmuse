@@ -7,7 +7,7 @@ const intro = "Find help with browsing the catalogue, saving and sharing product
 export const metadata = informationMetadata("/help", "Help Centre", intro);
 
 const questions = [
-  ["How do I browse the catalogue?", <>Open the <Link href="/catalog">Catalogue</Link> and use Category or Brand to narrow the results.</>],
+  ["How do I browse the catalogue?", <>Open the <Link href="/catalog" prefetch={false}>Catalogue</Link> and use Category or Brand to narrow the results.</>],
   ["How do I search for a product?", "Use search in the header or catalogue. Enter a product name or its LM reference."],
   ["How do I use My Selection?", <>Select the bookmark on a product card or use Add to Selection on a product page. Open <Link href="/my-selection">My Selection</Link> to review or remove saved products.</>],
   ["How do I share my selection?", "Choose Share Selection from My Selection, then Copy Link. Shared links are valid for 24 hours and can be opened by anyone with the link. Later edits to your personal list leave the shared link unchanged; once a link expires, create a new one from My Selection."],

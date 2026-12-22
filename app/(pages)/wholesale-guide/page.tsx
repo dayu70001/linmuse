@@ -75,10 +75,10 @@ export default function WholesaleGuidePage() {
             details before sending them to your assigned sales contact.
           </p>
           <div className="mt-7 flex flex-col justify-center gap-3 sm:flex-row">
-            <Link className="btn-primary w-full sm:w-auto" href="/catalog">
+            <Link className="btn-primary w-full sm:w-auto" href="/catalog" prefetch={false}>
               Shop Catalog
             </Link>
-            <Link className="btn-secondary w-full sm:w-auto" href="/new-arrivals">
+            <Link className="btn-secondary w-full sm:w-auto" href="/new-arrivals" prefetch={false}>
               View New Arrivals
             </Link>
           </div>

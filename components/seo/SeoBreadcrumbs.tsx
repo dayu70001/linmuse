@@ -14,7 +14,7 @@ export function SeoBreadcrumbs({ items }: { items: BreadcrumbItem[] }) {
                   {item.name}
                 </span>
               ) : (
-                <Link className="transition hover:text-gold" href={item.path}>
+                <Link className="transition hover:text-gold" href={item.path} prefetch={false}>
                   {item.name}
                 </Link>
               )}

@@ -67,7 +67,7 @@ export function SeoGuideLayout({ content }: { content: SeoGuideContent }) {
           <h2 className="font-serif text-3xl text-ink">Continue Your Research</h2>
           <div className="mt-7 flex flex-wrap justify-center gap-3">
             {content.relatedLinks.map((link, index) => (
-              <Link className={index === 0 ? "btn-primary" : "btn-secondary"} href={link.href} key={link.href}>
+              <Link className={index === 0 ? "btn-primary" : "btn-secondary"} href={link.href} key={link.href} prefetch={false}>
                 {link.label}
               </Link>
             ))}

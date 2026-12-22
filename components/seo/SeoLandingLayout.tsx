@@ -79,7 +79,7 @@ export function SeoLandingLayout({ content }: { content: SeoLandingContent }) {
               <h2 className="font-serif text-2xl text-ink">Browse Related Product Collections</h2>
               <div className="mt-5 flex flex-wrap gap-3">
                 {relatedCollections.map((link) => (
-                  <Link className="btn-secondary" href={link.href} key={link.href}>{link.label}</Link>
+                  <Link className="btn-secondary" href={link.href} key={link.href} prefetch={false}>{link.label}</Link>
                 ))}
               </div>
             </div>
@@ -102,6 +102,7 @@ export function SeoLandingLayout({ content }: { content: SeoLandingContent }) {
                 className={index === 0 ? "btn-primary" : "btn-secondary"}
                 href={link.href}
                 key={link.href}
+                prefetch={false}
               >
                 {link.label}
               </Link>

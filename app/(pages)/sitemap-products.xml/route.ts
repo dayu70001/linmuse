@@ -1,10 +1,9 @@
 const SITE_URL = "https://linmuse.com";
 const DEFAULT_API_BASE = "https://linmuse-catalog-api-staging.linmusedkbrand2026.workers.dev";
 const PRODUCT_SITEMAP_PAGE_SIZE = 1000;
-const FALLBACK_PRODUCT_SITEMAP_PAGE_COUNT = 8;
-// Sitemaps barely change; cache them hard at the Vercel edge (6h) so repeated
-// Googlebot crawls don't re-run this route. The underlying worker
-// /sitemap-products call is itself edge-cached, so D1 is not touched either way.
+const SITEMAP_FETCH_TIMEOUT_MS = 8000;
+// Sitemaps barely change; cache valid 200 responses at the Vercel edge (6h) so repeated
+// Googlebot crawls don't re-run this route. Error responses (404/502) MUST use no-store (AUD-15).
 const CACHE_CONTROL = "public, max-age=21600, s-maxage=21600, stale-while-revalidate=43200";
 const SITEMAP_REVALIDATE_SECONDS = 21600;
 
@@ -40,20 +39,21 @@ function xmlEscape(value: string) {
     .replace(/'/g, "&apos;");
 }
 
-function xmlResponse(body: string, status = 200) {
+function xmlResponse(body: string, status = 200, cacheControl = CACHE_CONTROL) {
   return new Response(body, {
     status,
     headers: {
       "content-type": "application/xml; charset=utf-8",
-      "cache-control": CACHE_CONTROL,
+      "cache-control": cacheControl,
     },
   });
 }
 
-function errorResponse() {
+function errorResponse(status = 502, message = "Product sitemap is temporarily unavailable.") {
   return xmlResponse(
-    `<?xml version="1.0" encoding="UTF-8"?>\n<error>Product sitemap is temporarily unavailable.</error>\n`,
-    502,
+    `<?xml version="1.0" encoding="UTF-8"?>\n<error>${xmlEscape(message)}</error>\n`,
+    status,
+    "no-store",
   );
 }
 
@@ -88,12 +88,15 @@ async function fetchProductSitemapPageCount(): Promise<number> {
       "x-linmuse-service-token": serviceToken,
     },
     next: { revalidate: SITEMAP_REVALIDATE_SECONDS },
+    signal: AbortSignal.timeout(SITEMAP_FETCH_TIMEOUT_MS),
   });
-  if (!response.ok) return FALLBACK_PRODUCT_SITEMAP_PAGE_COUNT;
+  if (!response.ok) {
+    throw new Error(`Product sitemap meta failed (HTTP ${response.status})`);
+  }
   const data = (await response.json()) as SitemapMetaResponse;
   const pages = Number(data.totalPages || 0);
   if (Number.isFinite(pages) && pages >= 1) return Math.min(Math.floor(pages), 500);
-  return FALLBACK_PRODUCT_SITEMAP_PAGE_COUNT;
+  throw new Error("Invalid sitemap totalPages");
 }
 
 async function fetchProductSitemapPage(page: number) {
@@ -108,8 +111,9 @@ async function fetchProductSitemapPage(page: number) {
       "x-linmuse-service-token": serviceToken,
     },
     next: { revalidate: SITEMAP_REVALIDATE_SECONDS },
+    signal: AbortSignal.timeout(SITEMAP_FETCH_TIMEOUT_MS),
   });
-  if (!response.ok) throw new Error("Product sitemap source failed");
+  if (!response.ok) throw new Error(`Product sitemap source failed (HTTP ${response.status})`);
   return response.json() as Promise<SitemapProductsResponse>;
 }
 
@@ -158,7 +162,11 @@ export async function GET(request: Request) {
 
     const page = positivePage(pageParam);
     const data = await fetchProductSitemapPage(page);
-    return xmlResponse(productUrlsetXml(data.products || []));
+    const items = data.products || [];
+    if (page > 1 && items.length === 0) {
+      return errorResponse(404, "Sitemap page not found.");
+    }
+    return xmlResponse(productUrlsetXml(items));
   } catch {
     return errorResponse();
   }

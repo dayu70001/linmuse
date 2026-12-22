@@ -132,7 +132,7 @@ export function MySelection() {
             <section className={styles.empty}>
               <h2>Your selection is empty</h2>
               <p>Explore the catalogue to start selecting products.</p>
-              <Link className={styles.secondary} href="/catalog">Explore Catalogue</Link>
+              <Link className={styles.secondary} href="/catalog" prefetch={false}>Explore Catalogue</Link>
             </section>
           )}
         </div>

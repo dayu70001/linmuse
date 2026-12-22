@@ -8,10 +8,17 @@ import styles from "@/components/home/Home.module.css";
 import { getCatalogProducts, type CatalogProduct } from "@/lib/products";
 import { getHomeCategoryLatestFromD1, isD1WorkerProductSource } from "@/lib/productsD1Api";
 
+import { buildCanonical } from "@/lib/seo";
+
+export const revalidate = 600;
+
 export const metadata: Metadata = {
   title: "LINMUSE — Independent Fashion & Lifestyle Showroom",
   description:
     "Discover clothing, footwear, bags, watches, and accessories — presented in one independent visual catalogue.",
+  alternates: {
+    canonical: buildCanonical("/"),
+  },
 };
 
 const IMG = {

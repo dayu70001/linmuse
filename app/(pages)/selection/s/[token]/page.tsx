@@ -39,18 +39,18 @@ export default async function SharedSelectionPage({ params }: { params: Promise<
         <section className={styles.empty}>
           <h2>This selection has expired</h2>
           <p>Shared selections are available for 24 hours. Please ask the sender to create a new link.</p>
-          <Link className={styles.secondary} href="/catalog">Explore Catalogue</Link>
+          <Link className={styles.secondary} href="/catalog" prefetch={false}>Explore Catalogue</Link>
         </section>
       ) : result.status === "unavailable" ? (
         <section className={styles.empty}>
           <h2>This selection is no longer available.</h2>
           <p>Shared selections are available for 24 hours. Please ask the sender to create a new link.</p>
-          <Link className={styles.secondary} href="/catalog">Explore Catalogue</Link>
+          <Link className={styles.secondary} href="/catalog" prefetch={false}>Explore Catalogue</Link>
         </section>
       ) : result.status === "error" || !selection ? (
         <section className={styles.empty}>
           <h2>This selection could not be loaded. Please try again later.</h2>
-          <Link className={styles.secondary} href="/catalog">Explore Catalogue</Link>
+          <Link className={styles.secondary} href="/catalog" prefetch={false}>Explore Catalogue</Link>
         </section>
       ) : (
         <>

@@ -52,6 +52,8 @@ const internalLinks = [
   { href: "/catalog", label: "Full Catalog" },
 ];
 
+export const revalidate = 600;
+
 export const metadata: Metadata = {
   title,
   description,
@@ -77,11 +79,25 @@ export const metadata: Metadata = {
 };
 
 export default async function BagsCatalogPage() {
-  const catalog = await getCatalogProducts({
-    category: "Bags",
-    page: "1",
-    pageSize: 24,
-  });
+  let catalog: Awaited<ReturnType<typeof getCatalogProducts>>;
+  try {
+    catalog = await getCatalogProducts({
+      category: "Bags",
+      page: "1",
+      pageSize: 24,
+    });
+  } catch (error) {
+    if (process.env.NEXT_PHASE !== "phase-production-build") throw error;
+    catalog = {
+      products: [],
+      total: 0,
+      page: 1,
+      pageSize: 24,
+      totalPages: 1,
+      filters: { category: "Bags", subcategory: "", brand: "", model: "", search: "" },
+      filterOptions: { categories: [], subcategories: [], brands: [], models: [] },
+    };
+  }
 
   return (
     <main className="overflow-x-hidden bg-white">
@@ -123,6 +139,7 @@ export default async function BagsCatalogPage() {
                     className="inline-flex min-h-10 items-center rounded border border-line px-4 py-2 text-sm font-bold text-ink transition hover:border-gold hover:text-gold"
                     href={item.href}
                     key={item.href}
+                    prefetch={false}
                   >
                     {item.label}
                   </Link>

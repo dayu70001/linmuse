@@ -106,9 +106,9 @@ export async function CatalogCollectionPage({
           </div>
 
           <div className="mt-8 flex flex-wrap gap-3">
-            <Link className="btn-primary" href={config.wholesalePage.href}>{config.wholesalePage.label}</Link>
-            <Link className="btn-secondary" href="/catalog">Full Catalog</Link>
-            <Link className="btn-secondary" href={config.catalogPage.href}>{config.catalogPage.label}</Link>
+            <Link className="btn-primary" href={config.wholesalePage.href} prefetch={false}>{config.wholesalePage.label}</Link>
+            <Link className="btn-secondary" href="/catalog" prefetch={false}>Full Catalog</Link>
+            <Link className="btn-secondary" href={config.catalogPage.href} prefetch={false}>{config.catalogPage.label}</Link>
           </div>
 
           <div className="mt-10 grid gap-8">
@@ -150,9 +150,9 @@ export async function CatalogCollectionPage({
 
           {collection.totalPages > 1 ? (
             <nav aria-label="Collection pagination" className="mt-8 flex flex-wrap items-center justify-center gap-3">
-              {collection.page > 1 ? <Link className="btn-secondary" href={paginationHref(config, collection.page - 1)}>Previous</Link> : null}
+              {collection.page > 1 ? <Link className="btn-secondary" href={paginationHref(config, collection.page - 1)} prefetch={false}>Previous</Link> : null}
               <span className="text-sm font-semibold text-muted">Page {collection.page} of {collection.totalPages}</span>
-              {collection.page < collection.totalPages ? <Link className="btn-secondary" href={paginationHref(config, collection.page + 1)}>Next</Link> : null}
+              {collection.page < collection.totalPages ? <Link className="btn-secondary" href={paginationHref(config, collection.page + 1)} prefetch={false}>Next</Link> : null}
             </nav>
           ) : null}
         </div>

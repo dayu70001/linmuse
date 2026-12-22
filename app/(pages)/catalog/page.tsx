@@ -38,7 +38,18 @@ export async function generateMetadata({
   const params = await searchParams;
   const title = catalogTitle(params?.category);
   const canonical = buildCanonical("/catalog");
-  const hasSearch = Boolean(String(params?.search || "").trim());
+  const hasNonIndexableParams = Boolean(
+    String(params?.search || "").trim() ||
+    String(params?.taxonomy || "").trim() ||
+    String(params?.brands || "").trim() ||
+    String(params?.brand || "").trim() ||
+    String(params?.model || "").trim() ||
+    String(params?.subcategory || "").trim() ||
+    String(params?.categories || "").trim() ||
+    String(params?.subcategories || "").trim() ||
+    String(params?.sort || "").trim() ||
+    (params?.page && Number(params.page) > 1),
+  );
 
   return {
     title,
@@ -59,7 +70,7 @@ export async function generateMetadata({
       description: catalogDescription,
     },
     robots: {
-      index: !hasSearch,
+      index: !hasNonIndexableParams,
       follow: true,
     },
   };

@@ -404,13 +404,19 @@ function normalizeActiveFilters(filters: CatalogFilters, filterOptions: CatalogF
   const canonicalCategory = l1Id ? TAXONOMY_L1_TO_DISPLAY_NAME[l1Id] : cleanTaxonomyValue(filters.category || "");
   const category = canonicalCategory && (l1Id || filterOptions.categories.includes(canonicalCategory)) ? canonicalCategory : ALL_CATEGORY;
   const subcategory = clean(filters.subcategory);
-  const brand = clean(filters.brand);
+  const rawBrand = clean(filters.brand);
+  const canonicalBrand = rawBrand ? canonicalizeBrand(rawBrand) : "";
+  const brand = canonicalBrand && filterOptions.brands.includes(canonicalBrand)
+    ? canonicalBrand
+    : rawBrand && filterOptions.brands.includes(rawBrand)
+      ? rawBrand
+      : "";
   const model = clean(filters.model);
 
   return {
     category,
     subcategory,
-    brand: brand && filterOptions.brands.includes(brand) ? brand : "",
+    brand,
     model: model && filterOptions.models.includes(model) ? model : "",
     search: clean(filters.search),
   };
@@ -506,30 +512,22 @@ async function getLimitedNewArrivalsFromD1(
   pageSize: number,
   filterOptions: CatalogFilterOptions,
   normalized: CatalogActiveFilters,
+  scopeL1Id: string | null = null,
 ): Promise<CatalogProductsResult> {
-  const perCategoryLimit = 50;
   let rows: CatalogProduct[] = [];
 
   if (normalized.category === ALL_CATEGORY) {
-    const visibleHomeCategories = HOME_FEATURED_CATEGORIES.filter((category) =>
-      filterOptions.categories.includes(category),
-    );
-    const batches = await Promise.all(
-      visibleHomeCategories.map(async (category) => {
-        const response = await fetchJson<D1CatalogResponse>(`/latest${queryString({
-          category,
-          page: 1,
-          pageSize: perCategoryLimit,
-        })}`, { revalidate: REVALIDATE_LATEST_SECONDS });
-        return (response.products || []).map(mapD1Product);
-      }),
-    );
-    rows = batches.flat();
+    // Single indexed /latest call (replaces 5 per-category fan-out calls).
+    const response = await fetchJson<D1CatalogResponse>(`/latest${queryString({
+      page: 1,
+      pageSize: NEW_ARRIVALS_TOTAL_LIMIT,
+    })}`, { revalidate: REVALIDATE_LATEST_SECONDS });
+    rows = (response.products || []).map(mapD1Product);
   } else {
     const response = await fetchJson<D1CatalogResponse>(`/latest${queryString({
-      category: normalized.category,
+      category: scopeL1Id || normalized.category,
       page: 1,
-      pageSize: perCategoryLimit,
+      pageSize: 50,
     })}`, { revalidate: REVALIDATE_LATEST_SECONDS });
     rows = (response.products || []).map(mapD1Product);
   }
@@ -564,7 +562,97 @@ export async function getCatalogProductsFromD1(filters: CatalogFilters = {}): Pr
   const page = parsePage(filters.page);
   const pageSize = filters.pageSize || 24;
   const requestedCategory = clean(filters.category);
-  const scopeL1Id = resolveLegacyCategoryToL1Id(requestedCategory);
+  const hasExplicitCategory = Boolean(requestedCategory && requestedCategory !== ALL_CATEGORY);
+  const scopeL1Id = hasExplicitCategory ? resolveLegacyCategoryToL1Id(requestedCategory) : null;
+
+  // Fast path for /new-arrivals: skip unused /filters call and fetch /latest directly.
+  if (filters.onlyNew) {
+    const defaultOptions: CatalogFilterOptions = {
+      categories: [ALL_CATEGORY, ...HOME_FEATURED_CATEGORIES],
+      subcategories: [],
+      brands: [],
+      models: [],
+    };
+    if (hasExplicitCategory && !scopeL1Id) {
+      return {
+        ...emptyD1CatalogResult(
+          1,
+          pageSize,
+          { category: requestedCategory, subcategory: clean(filters.subcategory), brand: clean(filters.brand), model: clean(filters.model), search: clean(filters.search) },
+          defaultOptions,
+        ),
+        taxonomyTree: [],
+      };
+    }
+    const categoryDisplay = scopeL1Id ? TAXONOMY_L1_TO_DISPLAY_NAME[scopeL1Id] : ALL_CATEGORY;
+    const rawBrand = clean(filters.brand);
+    const canonicalBrand = rawBrand ? canonicalizeBrand(rawBrand) : "";
+    const normalized: CatalogActiveFilters = {
+      category: categoryDisplay,
+      subcategory: clean(filters.subcategory),
+      brand: canonicalBrand,
+      model: clean(filters.model),
+      search: clean(filters.search),
+    };
+    try {
+      const result = await getLimitedNewArrivalsFromD1(
+        1,
+        250,
+        defaultOptions,
+        { ...normalized, search: "", brand: "", subcategory: "" },
+        scopeL1Id,
+      );
+      const newArrivalsTree = buildNonEmptyTaxonomyTree(collectTaxonomyCountsFromProducts(result.products), scopeL1Id);
+      const parse = (value?: string | null): string[] => {
+        try {
+          const parsed = JSON.parse(value || "[]");
+          return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string" && x.length > 0) : [];
+        } catch {
+          return [];
+        }
+      };
+      const brands = parse(filters.brands).map((b) => canonicalizeBrand(b)).filter(Boolean);
+      const { ids: selectedTaxonomyIds, hadInput: hadTaxonomyInput } = resolveIncomingTaxonomyFilterIds(filters, normalized.category);
+
+      const scopedRows = result.products.filter((p) => {
+        const taxonomyOk = hadTaxonomyInput
+          ? selectedTaxonomyIds.length > 0 && productMatchesTaxonomyIds(p, selectedTaxonomyIds)
+          : !normalized.subcategory || p.subcategory === normalized.subcategory;
+        const searchOk =
+          !normalized.search ||
+          `${p.product_code} ${p.title_en} ${p.seo_content?.display_title || ""} ${p.brand || ""} ${p.model || ""}`
+            .toLowerCase()
+            .includes(normalized.search.toLowerCase());
+        return taxonomyOk && searchOk;
+      });
+      defaultOptions.brands = sortBrands(scopedRows.map((p) => p.brand || ""));
+      if (normalized.brand && !defaultOptions.brands.includes(normalized.brand)) {
+        normalized.brand = "";
+      }
+      const rows = scopedRows.filter(
+        (p) =>
+          (!brands.length || brands.includes(canonicalizeBrand(p.brand))) &&
+          (!normalized.brand || canonicalizeBrand(p.brand) === normalized.brand),
+      );
+      if (filters.sort === "oldest") rows.reverse();
+      const totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
+      const safePage = Math.min(page, totalPages);
+      return {
+        ...result,
+        products: rows.slice((safePage - 1) * pageSize, safePage * pageSize),
+        page: safePage,
+        pageSize,
+        total: rows.length,
+        totalPages,
+        filters: normalized,
+        filterOptions: defaultOptions,
+        taxonomyTree: newArrivalsTree,
+      };
+    } catch (error) {
+      if (error instanceof CatalogApiError && error.retryable) throw error;
+      return { ...emptyD1CatalogResult(page, pageSize, normalized, defaultOptions), taxonomyTree: [] };
+    }
+  }
 
   // Single /filters call fetches global taxonomyCounts plus brands scoped to active taxonomy/category/search.
   const filterResp = await fetchJson<D1FiltersResponse>(
@@ -589,6 +677,18 @@ export async function getCatalogProductsFromD1(filters: CatalogFilters = {}): Pr
   const globalTaxonomyCounts = filterResp.taxonomyCounts || {};
   const taxonomyTree = buildNonEmptyTaxonomyTree(globalTaxonomyCounts, scopeL1Id);
 
+  if (hasExplicitCategory && !scopeL1Id) {
+    return {
+      ...emptyD1CatalogResult(
+        1,
+        pageSize,
+        { category: requestedCategory, subcategory: clean(filters.subcategory), brand: clean(filters.brand), model: clean(filters.model), search: clean(filters.search) },
+        initialOptions,
+      ),
+      taxonomyTree,
+    };
+  }
+
   if (scopeL1Id === "fragrances" && !(globalTaxonomyCounts["fragrances"] > 0)) {
     return {
       ...emptyD1CatalogResult(
@@ -602,57 +702,6 @@ export async function getCatalogProductsFromD1(filters: CatalogFilters = {}): Pr
   }
 
   const normalized = normalizeActiveFilters(filters, initialOptions);
-
-  if (filters.onlyNew) {
-    try {
-      const result = await getLimitedNewArrivalsFromD1(1, 250, initialOptions, { ...normalized, search: "", brand: "", subcategory: "" });
-      const newArrivalsTree = buildNonEmptyTaxonomyTree(collectTaxonomyCountsFromProducts(result.products), scopeL1Id);
-      const parse = (value?: string | null): string[] => {
-        try {
-          const parsed = JSON.parse(value || "[]");
-          return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string" && x.length > 0) : [];
-        } catch {
-          return [];
-        }
-      };
-      const brands = parse(filters.brands);
-      const { ids: selectedTaxonomyIds, hadInput: hadTaxonomyInput } = resolveIncomingTaxonomyFilterIds(filters, normalized.category);
-
-      const scopedRows = result.products.filter((p) => {
-        const taxonomyOk = hadTaxonomyInput
-          ? selectedTaxonomyIds.length > 0 && productMatchesTaxonomyIds(p, selectedTaxonomyIds)
-          : !normalized.subcategory || p.subcategory === normalized.subcategory;
-        const searchOk =
-          !normalized.search ||
-          `${p.product_code} ${p.title_en} ${p.seo_content?.display_title || ""} ${p.brand || ""} ${p.model || ""}`
-            .toLowerCase()
-            .includes(normalized.search.toLowerCase());
-        return taxonomyOk && searchOk;
-      });
-      initialOptions.brands = sortBrands(scopedRows.map((p) => p.brand || ""));
-      const rows = scopedRows.filter(
-        (p) =>
-          (!brands.length || brands.includes(canonicalizeBrand(p.brand))) &&
-          (!normalized.brand || canonicalizeBrand(p.brand) === normalized.brand),
-      );
-      if (filters.sort === "oldest") rows.reverse();
-      const totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
-      const safePage = Math.min(page, totalPages);
-      return {
-        ...result,
-        products: rows.slice((safePage - 1) * pageSize, safePage * pageSize),
-        page: safePage,
-        pageSize,
-        total: rows.length,
-        totalPages,
-        filters: normalized,
-        filterOptions: initialOptions,
-        taxonomyTree: newArrivalsTree,
-      };
-    } catch {
-      return { ...emptyD1CatalogResult(page, pageSize, normalized, initialOptions), taxonomyTree };
-    }
-  }
 
   let response: D1CatalogResponse;
   try {
@@ -670,7 +719,8 @@ export async function getCatalogProductsFromD1(filters: CatalogFilters = {}): Pr
       brands: filters.brands,
       sort: filters.sort,
     })}`, { revalidate: REVALIDATE_CATALOG_SECONDS });
-  } catch {
+  } catch (error) {
+    if (error instanceof CatalogApiError && error.retryable) throw error;
     return { ...emptyD1CatalogResult(page, pageSize, normalized, initialOptions), taxonomyTree };
   }
 
@@ -734,7 +784,8 @@ export async function getCatalogCollectionProductsFromD1({
       pageSize: Number(response.pageSize || safePageSize),
       totalPages,
     };
-  } catch {
+  } catch (error) {
+    if (error instanceof CatalogApiError && error.retryable) throw error;
     return { products: [], total: 0, page: 1, pageSize: safePageSize, totalPages: 1 };
   }
 }

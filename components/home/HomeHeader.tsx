@@ -96,6 +96,7 @@ export function HomeHeader() {
       <div className={`${styles.shell} ${styles.headerRow}`}>
         <Link
           href="/"
+          prefetch={false}
           aria-label="LINMUSE home"
           className={`${styles.logo} text-[18px] font-medium tracking-[0.3em] lg:text-[22px]`}
         >
