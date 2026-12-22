@@ -18,16 +18,50 @@ type D1PreparedStatement = {
 
 type D1Database = {
   prepare: (sql: string) => D1PreparedStatement;
+  batch?: (statements: D1PreparedStatement[]) => Promise<unknown[]>;
+};
+
+type R2PutOptions = {
+  httpMetadata?: { contentType?: string; cacheControl?: string };
+  customMetadata?: Record<string, string>;
+};
+
+type R2ObjectHead = {
+  key: string;
+  size: number;
+  httpMetadata?: { contentType?: string; cacheControl?: string };
+  customMetadata?: Record<string, string>;
+};
+
+type R2Bucket = {
+  head: (key: string) => Promise<R2ObjectHead | null>;
+  put: (key: string, value: ArrayBuffer | Uint8Array | ReadableStream | string, options?: R2PutOptions) => Promise<R2ObjectHead | null>;
+  delete: (keys: string | string[]) => Promise<void>;
+  list: (options?: { prefix?: string; limit?: number }) => Promise<{ objects: Array<{ key: string }> }>;
 };
 
 export interface Env {
   DB: D1Database;
   SELECTION_DB?: D1Database;
+  PRODUCT_IMAGES?: R2Bucket;
   CATALOG_API_AUTH_ENFORCED?: string;
   CATALOG_API_TOKEN?: string;
+  CATALOG_PUBLISH_TOKEN?: string;
 }
 
 const SERVICE_TOKEN_HEADER = "x-linmuse-service-token";
+const MEDIA_ORIGIN = "https://img.linmuse.com";
+const PUBLISH_CODE_RE = /^LM-(?:APP|SHO|BAG|WAT|ACC|FRA|TST)-\d{4,12}$/;
+const REAL_PUBLISH_CODE_RE = /^LM-(?:APP|SHO|BAG|WAT|ACC|FRA)-\d{4,12}$/;
+const R2_MEDIA_KEY_RE = /^products\/(apparel|shoes|bags|watches|accessories|fragrances|test)\/(LM-(?:APP|SHO|BAG|WAT|ACC|FRA|TST)-\d{4,12})\/(thumbs|display)\/(0[1-9])\.webp$/;
+const L1_PUBLISH_CONFIG: Record<string, { prefix: string; folder: string; legacyCategory: string }> = {
+  clothing: { prefix: "APP", folder: "apparel", legacyCategory: "Apparel" },
+  shoes: { prefix: "SHO", folder: "shoes", legacyCategory: "Shoes" },
+  bags: { prefix: "BAG", folder: "bags", legacyCategory: "Bags" },
+  watches: { prefix: "WAT", folder: "watches", legacyCategory: "Watches" },
+  accessories: { prefix: "ACC", folder: "accessories", legacyCategory: "Accessories" },
+  fragrances: { prefix: "FRA", folder: "fragrances", legacyCategory: "Fragrances" },
+};
 const textEncoder = new TextEncoder();
 
 function timingSafeStringEqual(a: string, b: string): boolean {
@@ -52,6 +86,17 @@ function isAuthorizedRequest(request: Request, env: Env): boolean {
   const expected = String(env.CATALOG_API_TOKEN ?? "").trim();
   if (!expected) return false;
   const provided = String(request.headers.get(SERVICE_TOKEN_HEADER) ?? "").trim();
+  if (!provided) return false;
+  return timingSafeStringEqual(provided, expected);
+}
+
+function isPublishAuthorized(request: Request, env: Env): boolean {
+  const expected = String(env.CATALOG_PUBLISH_TOKEN ?? "").trim();
+  if (expected.length < 32) return false;
+  const auth = String(request.headers.get("authorization") ?? "").trim();
+  const match = /^Bearer\s+(.+)$/i.exec(auth);
+  if (!match) return false;
+  const provided = match[1].trim();
   if (!provided) return false;
   return timingSafeStringEqual(provided, expected);
 }
@@ -133,7 +178,7 @@ const DETAIL_FIELDS = [
   "is_active",
 ].join(", ");
 
-const SORT_SQL = "ORDER BY CAST(substr(product_code, 8) AS INTEGER) DESC, imported_at DESC, created_at DESC, product_code DESC";
+const SORT_SQL = "ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC";
 
 // product_seo_content columns the front-end short-card actually consumes.
 // product_seo_content is a SEPARATE table; the worker LEFT JOINs it onto
@@ -207,18 +252,228 @@ const BAG_SUBCATEGORY_ORDER = [
   "Clutches",
 ];
 
-// Cache-Control strings used both as the response header AND as the TTL the
-// Cloudflare Cache API honors when we cache.put() the response. Every hot GET
-// endpoint is now backed by the edge Cache API (see serveCached) so a repeat
-// request for the same normalized key never reaches D1.
-// Bump this version whenever D1 taxonomy schema or filter response shape changes
-// so stale Cloudflare Edge Cache entries from prior versions are never served.
-const CACHE_SCHEMA_VERSION = "v311";
+// Multi-layer cache architecture (V3.1.4):
+// Cloudflare Cache API (`caches.default`) is a no-op on `*.workers.dev` subdomains.
+// We therefore layer:
+//   L1: Per-isolate bounded LRU Memory Cache with TTL + 24h stale-if-error grace
+//       + singleflight in-flight deduplication (eliminates repeat D1 reads & stampedes).
+//   L2: Cloudflare Cache API (`caches.default`, activates automatically on custom domains).
+//   L3: Precomputed 1-row D1 `catalog_stats_cache` (`global_snapshot`) for cold isolates.
+//
+// Cache scope separation:
+//   - Listing / aggregation endpoints (`/catalog`, `/latest`, `/filters`, `/sitemap-products`, dynamic COUNT)
+//     are versioned by `catalog_epoch`.
+//   - Individual product & related endpoints (`/product/:id`, `/related`) use static `CACHE_SCHEMA_VERSION`
+//     so publishing a new product NEVER wipes the cache of 8,127 unchanged products; only the modified
+//     product's own cache keys are explicitly evicted.
+const CACHE_SCHEMA_VERSION = "v314";
+let cachedEpoch = `${CACHE_SCHEMA_VERSION}-0`;
+let cachedEpochCheckedAt = 0;
+const EPOCH_MEM_TTL_MS = 120_000;
+
+const MEM_CACHE_MAX_ENTRIES = 1200;
+const STALE_IF_ERROR_GRACE_MS = 24 * 60 * 60 * 1000;
+const D1_CIRCUIT_COOLDOWN_MS = 30_000;
+let d1CircuitOpenUntil = 0;
+
+type MemCacheEntry = {
+  body: string;
+  status: number;
+  contentType: string;
+  cacheControl: string;
+  freshUntil: number;
+  staleUntil: number;
+};
+
+const memCache = new Map<string, MemCacheEntry>();
+const inFlightRequests = new Map<string, Promise<MemCacheEntry>>();
+
+type GlobalStatsSnapshot = {
+  totalPublished: number;
+  taxonomyCounts: Record<string, number>;
+  brandCountsAll: Record<string, number>;
+  brandCountsByL1: Record<string, Record<string, number>>;
+  epoch: string;
+  updatedAt: string;
+};
+
+let memGlobalStats: { snapshot: GlobalStatsSnapshot; checkedAt: number } | null = null;
+let globalStatsInFlight: Promise<GlobalStatsSnapshot> | null = null;
+const GLOBAL_STATS_MEM_TTL_MS = 120_000;
+
+function isD1OutageError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error || "");
+  return /exceeded|daily limit|quota|D1_ERROR|database is locked|overloaded|temporarily unavailable|too many requests|503/i.test(msg);
+}
+
+function isD1CircuitOpen(now = Date.now()): boolean {
+  return now < d1CircuitOpenUntil;
+}
+
+function tripD1Circuit(now = Date.now()): void {
+  d1CircuitOpenUntil = now + D1_CIRCUIT_COOLDOWN_MS;
+}
+
+function memCacheGet(key: string): MemCacheEntry | undefined {
+  const entry = memCache.get(key);
+  if (!entry) return undefined;
+  // Refresh LRU order
+  memCache.delete(key);
+  memCache.set(key, entry);
+  return entry;
+}
+
+function memCacheSet(key: string, entry: MemCacheEntry): void {
+  if (memCache.has(key)) memCache.delete(key);
+  memCache.set(key, entry);
+  while (memCache.size > MEM_CACHE_MAX_ENTRIES) {
+    const oldest = memCache.keys().next().value;
+    if (oldest === undefined) break;
+    memCache.delete(oldest);
+  }
+}
+
+function memCacheDeleteByPrefix(prefix: string): void {
+  for (const key of memCache.keys()) {
+    if (key.startsWith(prefix)) memCache.delete(key);
+  }
+}
+
+function parseMaxAgeSeconds(cacheControl: string, fallbackSeconds = 300): number {
+  const match = /(?:s-maxage|max-age)=(\d+)/i.exec(cacheControl);
+  if (!match) return fallbackSeconds;
+  const parsed = Number(match[1]);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallbackSeconds;
+}
+
+function responseFromMemEntry(entry: MemCacheEntry, cacheStatus: string, endpoint: string, extra: Record<string, string>, overrideCacheControl?: string): Response {
+  const headers = new Headers({
+    "content-type": entry.contentType || "application/json; charset=utf-8",
+    "cache-control": overrideCacheControl ?? entry.cacheControl,
+    "access-control-allow-origin": "*",
+    "access-control-allow-methods": "GET, OPTIONS",
+    "access-control-allow-headers": "content-type",
+    "x-linmuse-cache": cacheStatus,
+    "x-linmuse-cache-endpoint": endpoint,
+  });
+  for (const [k, v] of Object.entries(extra)) headers.set(k, v);
+  return new Response(entry.body, { status: entry.status, headers });
+}
+
+function serviceUnavailableResponse(endpoint: string, extra: Record<string, string> = {}): Response {
+  const headers = new Headers({
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+    "retry-after": "60",
+    "access-control-allow-origin": "*",
+    "access-control-allow-methods": "GET, OPTIONS",
+    "access-control-allow-headers": "content-type",
+    "x-linmuse-cache": "ERROR-503",
+    "x-linmuse-cache-endpoint": endpoint,
+  });
+  for (const [k, v] of Object.entries(extra)) headers.set(k, v);
+  return new Response(
+    JSON.stringify({
+      error: "Catalogue service temporarily unavailable. Please try again shortly.",
+      retryable: true,
+    }),
+    { status: 503, headers },
+  );
+}
+
+async function getCacheVersion(env: Env): Promise<string> {
+  const now = Date.now();
+  if (now - cachedEpochCheckedAt < EPOCH_MEM_TTL_MS || isD1CircuitOpen(now)) return cachedEpoch;
+  cachedEpochCheckedAt = now;
+  try {
+    const row = await env.DB
+      .prepare("SELECT value FROM catalog_meta WHERE key = 'cache_epoch' LIMIT 1")
+      .first<{ value?: string }>();
+    const value = clean(row?.value || "", 64);
+    if (value) cachedEpoch = value;
+  } catch (error) {
+    if (isD1OutageError(error)) tripD1Circuit(now);
+    // Graceful fallback: keep last known epoch without failing the request.
+  }
+  return cachedEpoch;
+}
+
+function evictProductCache(ctx: ExecutionCtx, origin: string, product?: { slug?: string; product_code?: string }): void {
+  const cache = (caches as CloudflareCacheStorage).default;
+  const targets: string[] = [];
+  if (product?.slug) {
+    const slugKey = `${origin}/product/${encodeURIComponent(product.slug)}?_cv=${encodeURIComponent(CACHE_SCHEMA_VERSION)}`;
+    targets.push(slugKey);
+    memCache.delete(slugKey);
+  }
+  if (product?.product_code) {
+    const codeKey = `${origin}/product/${encodeURIComponent(product.product_code)}?_cv=${encodeURIComponent(CACHE_SCHEMA_VERSION)}`;
+    const codeLowerKey = `${origin}/product/${encodeURIComponent(product.product_code.toLowerCase())}?_cv=${encodeURIComponent(CACHE_SCHEMA_VERSION)}`;
+    const relatedKey = `${origin}/related?code=${encodeURIComponent(product.product_code)}&_cv=${encodeURIComponent(CACHE_SCHEMA_VERSION)}`;
+    targets.push(codeKey, codeLowerKey, relatedKey);
+    memCache.delete(codeKey);
+    memCache.delete(codeLowerKey);
+    memCache.delete(relatedKey);
+  }
+  if (targets.length > 0) {
+    ctx.waitUntil(Promise.allSettled(targets.map((target) => cache.delete(new Request(target, { method: "GET" })))));
+  }
+}
+
+async function bumpCacheEpoch(
+  ctx: ExecutionCtx,
+  env: Env,
+  origin: string,
+  product?: { slug?: string; product_code?: string },
+): Promise<string> {
+  const next = `${CACHE_SCHEMA_VERSION}-${Date.now().toString(36)}`;
+  const nowIso = new Date().toISOString();
+  cachedEpoch = next;
+  cachedEpochCheckedAt = Date.now();
+  try {
+    await env.DB
+      .prepare(
+        "INSERT INTO catalog_meta (key, value, updated_at) VALUES ('cache_epoch', ?, ?) " +
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+      )
+      .bind(next, nowIso)
+      .run?.();
+    await env.DB
+      .prepare("UPDATE catalog_stats_cache SET epoch = ?, updated_at = ? WHERE stat_key = 'global_snapshot'")
+      .bind(next, nowIso)
+      .run?.();
+  } catch {
+    // Ignore if catalog_meta / catalog_stats_cache table is absent in minimal local mock.
+  }
+  if (memGlobalStats) {
+    memGlobalStats = {
+      snapshot: { ...memGlobalStats.snapshot, epoch: next, updatedAt: nowIso },
+      checkedAt: Date.now(),
+    };
+  }
+  // Evict listing & stats entries in local isolate memory; keep unchanged /product/* and /related warm.
+  memCacheDeleteByPrefix(`${origin}/catalog`);
+  memCacheDeleteByPrefix(`${origin}/latest`);
+  memCacheDeleteByPrefix(`${origin}/filters`);
+  memCacheDeleteByPrefix(`${origin}/sitemap-products`);
+  memCacheDeleteByPrefix(`${origin}/__internal/count/`);
+  if (product) evictProductCache(ctx, origin, product);
+
+  const cache = (caches as CloudflareCacheStorage).default;
+  const targets = [
+    `${origin}/catalog?_cv=${encodeURIComponent(next)}`,
+    `${origin}/latest?_cv=${encodeURIComponent(next)}`,
+    `${origin}/filters?_cv=${encodeURIComponent(next)}`,
+    `${origin}/sitemap-products?meta=1&pageSize=1000&_cv=${encodeURIComponent(next)}`,
+  ];
+  ctx.waitUntil(Promise.allSettled(targets.map((target) => cache.delete(new Request(target, { method: "GET" })))));
+  return next;
+}
 
 const CACHE_CATALOG = "public, max-age=600, s-maxage=600, stale-while-revalidate=1800";
-const CACHE_LATEST = "public, max-age=900, s-maxage=900, stale-while-revalidate=1800";
+const CACHE_LATEST = "public, max-age=600, s-maxage=600, stale-while-revalidate=1800";
 const CACHE_PRODUCT = "public, max-age=1800, s-maxage=1800, stale-while-revalidate=3600";
-const CACHE_RELATED = "public, max-age=1800, s-maxage=1800, stale-while-revalidate=3600";
+const CACHE_RELATED = "public, max-age=3600, s-maxage=3600, stale-while-revalidate=7200";
 const CACHE_COUNT = "public, max-age=600, s-maxage=600, stale-while-revalidate=1800";
 // Short negative cache so a flood of non-existent slugs (scrapers / stale links)
 // can't keep hammering D1 with full lookups.
@@ -272,25 +527,72 @@ function jsonCached(value: unknown, cacheControl: string, status = 200) {
   });
 }
 
-// Build a normalized GET Request to use as the Cache API key. Only the
-// whitelisted business params for the endpoint are kept (trimmed + sorted), so
-// `?page=1&utm_source=x&fbclid=y` and `?page=1` collapse to the same key.
-// `pathOverride` lets /product/:id pass its decoded id as the cache path.
-function normalizedCacheKey(request: Request, endpoint: string, pathOverride?: string) {
+function normalizeCacheParamValue(endpoint: string, name: string, raw: string): string {
+  const value = clean(raw, 4000);
+  if (!value) return "";
+  if (name === "category") {
+    const l1 = resolveLegacyCategoryToL1Id(value);
+    return l1 || value.toLowerCase();
+  }
+  if (name === "taxonomy" || name === "categories" || name === "subcategories" || name === "brands") {
+    const arr = parseJsonArray(value)
+      .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      .map((item) => {
+        if (name === "categories") return resolveLegacyCategoryToL1Id(item) || clean(item, 120);
+        if (name === "brands") return canonicalBrand(item) || clean(item, 120);
+        return clean(item, 200);
+      })
+      .filter(Boolean);
+    if (arr.length === 0) return "";
+    const uniqueSorted = [...new Set(arr)].sort((a, b) => a.localeCompare(b));
+    return JSON.stringify(uniqueSorted);
+  }
+  if (name === "brand") {
+    return canonicalBrand(value) || value;
+  }
+  if (name === "search") {
+    const sanitized = sanitizeSearchInput(value);
+    if (!sanitized) return "";
+    return /^LM-[A-Z]{2,5}-\d{3,12}$/i.test(sanitized) ? sanitized.toUpperCase() : sanitized.toLowerCase();
+  }
+  if (name === "page") {
+    const p = positiveInt(value, 1, 100000);
+    return p === 1 ? "" : String(p);
+  }
+  if (name === "pageSize") {
+    const max = endpoint === "sitemap-products" ? 1000 : 50;
+    const def = endpoint === "sitemap-products" ? 1000 : 24;
+    const ps = positiveInt(value, def, max);
+    return ps === def ? "" : String(ps);
+  }
+  if (name === "sort") {
+    return value === "oldest" ? "oldest" : "";
+  }
+  if (name === "code") {
+    return value.toUpperCase();
+  }
+  return value;
+}
+
+// Build a normalized GET Request to use as the Cache key. Only the whitelisted
+// business params for the endpoint are kept (canonicalized + sorted), so
+// `?category=Apparel&page=1&utm_source=x` and `?category=Clothing` collapse to
+// the exact same key.
+function normalizedCacheKey(request: Request, endpoint: string, cacheVersion: string, pathOverride?: string) {
   const src = new URL(request.url);
   const key = new URL(src.origin + (pathOverride ?? src.pathname));
   const allowed = ALLOWED_CACHE_PARAMS[endpoint] || [];
   const pairs: Array<[string, string]> = [];
   for (const name of allowed) {
     const raw = src.searchParams.get(name);
-    if (raw == null) continue;
-    const value = clean(raw, 4000);
-    if (!value || IGNORED_CACHE_PARAMS.has(name)) continue;
+    if (raw == null || IGNORED_CACHE_PARAMS.has(name)) continue;
+    const value = normalizeCacheParamValue(endpoint, name, raw);
+    if (!value) continue;
     pairs.push([name, value]);
   }
   pairs.sort((a, b) => a[0].localeCompare(b[0]));
   for (const [name, value] of pairs) key.searchParams.set(name, value);
-  key.searchParams.set("_cv", CACHE_SCHEMA_VERSION);
+  key.searchParams.set("_cv", cacheVersion);
   return new Request(key.toString(), { method: "GET" });
 }
 
@@ -303,38 +605,104 @@ type ServeCachedOptions = {
   produce: () => Promise<Response>;
 };
 
-// Generic Cloudflare Cache API wrapper for every hot GET endpoint. On a HIT the
-// stored response is returned without touching D1. On a MISS we run `produce`
-// (which queries D1), tag it, and — only for cacheable statuses — store it.
+// Multi-layer Cache wrapper:
+//   1. In-isolate MemCache (fresh HIT -> 0 D1 reads even on *.workers.dev)
+//   2. Cloudflare Cache API (caches.default HIT on custom domains / local miniflare)
+//   3. Circuit-breaker & Stale-If-Error fallback during D1 outages/quota exhaustion
+//   4. Singleflight deduplication on cache MISS so concurrent requests share 1 D1 query
 async function serveCached(ctx: ExecutionCtx, opts: ServeCachedOptions): Promise<Response> {
   const cache = (caches as CloudflareCacheStorage).default;
   const extra = opts.extraHeaders || {};
+  const cacheKeyStr = opts.key.url;
+  const now = Date.now();
 
-  const hit = await cache.match(opts.key);
-  if (hit) {
-    const headers = new Headers(hit.headers);
-    headers.set("x-linmuse-cache", "HIT");
-    headers.set("x-linmuse-cache-endpoint", opts.endpoint);
-    for (const [k, v] of Object.entries(extra)) headers.set(k, v);
-    return new Response(hit.body, { status: hit.status, statusText: hit.statusText, headers });
+  // Layer 1: In-isolate Memory Cache
+  const memHit = memCacheGet(cacheKeyStr);
+  if (memHit && memHit.freshUntil > now) {
+    return responseFromMemEntry(memHit, "HIT-MEM", opts.endpoint, extra);
   }
 
-  const fresh = await opts.produce();
-  const freshCacheControl = fresh.headers.get("cache-control") || "";
-  let storeCacheControl: string | undefined;
-  if (freshCacheControl.includes("no-store")) storeCacheControl = undefined;
-  else if (fresh.status === 200) storeCacheControl = opts.okCacheControl;
-  else if (fresh.status === 404 && opts.notFoundCacheControl) storeCacheControl = opts.notFoundCacheControl;
+  // Layer 2: Cloudflare Edge Cache API
+  const edgeHit = await cache.match(opts.key).catch(() => undefined);
+  if (edgeHit) {
+    const body = await edgeHit.text();
+    const cc = edgeHit.headers.get("cache-control") || opts.okCacheControl;
+    const contentType = edgeHit.headers.get("content-type") || "application/json; charset=utf-8";
+    if (edgeHit.status === 200 || (edgeHit.status === 404 && opts.notFoundCacheControl)) {
+      const ttlMs = parseMaxAgeSeconds(cc, 300) * 1000;
+      memCacheSet(cacheKeyStr, {
+        body,
+        status: edgeHit.status,
+        contentType,
+        cacheControl: cc,
+        freshUntil: now + ttlMs,
+        staleUntil: edgeHit.status === 200 ? now + Math.max(ttlMs, STALE_IF_ERROR_GRACE_MS) : now + ttlMs,
+      });
+    }
+    const headers = new Headers(edgeHit.headers);
+    headers.set("x-linmuse-cache", "HIT-EDGE");
+    headers.set("x-linmuse-cache-endpoint", opts.endpoint);
+    for (const [k, v] of Object.entries(extra)) headers.set(k, v);
+    return new Response(body, { status: edgeHit.status, statusText: edgeHit.statusText, headers });
+  }
 
-  const headers = new Headers(fresh.headers);
-  headers.set("x-linmuse-cache", "MISS");
-  headers.set("x-linmuse-cache-endpoint", opts.endpoint);
-  if (storeCacheControl) headers.set("cache-control", storeCacheControl);
-  for (const [k, v] of Object.entries(extra)) headers.set(k, v);
+  // Circuit breaker: avoid hammering D1 when quota is exhausted or D1 is unavailable.
+  if (isD1CircuitOpen(now)) {
+    if (memHit && memHit.status === 200 && memHit.staleUntil > now) {
+      return responseFromMemEntry(memHit, "STALE-ON-ERROR", opts.endpoint, extra, "public, max-age=60, s-maxage=60");
+    }
+    return serviceUnavailableResponse(opts.endpoint, extra);
+  }
 
-  const out = new Response(fresh.body, { status: fresh.status, statusText: fresh.statusText, headers });
-  if (storeCacheControl) ctx.waitUntil(cache.put(opts.key, out.clone()));
-  return out;
+  // Singleflight deduplication: coalesce concurrent misses for the exact same key.
+  let pending = inFlightRequests.get(cacheKeyStr);
+  let isOwner = false;
+  if (!pending) {
+    isOwner = true;
+    pending = (async () => {
+      const fresh = await opts.produce();
+      const body = await fresh.text();
+      const freshCacheControl = fresh.headers.get("cache-control") || "";
+      const contentType = fresh.headers.get("content-type") || "application/json; charset=utf-8";
+      let storeCacheControl: string | undefined;
+      if (freshCacheControl.includes("no-store")) storeCacheControl = undefined;
+      else if (fresh.status === 200) storeCacheControl = opts.okCacheControl;
+      else if (fresh.status === 404 && opts.notFoundCacheControl) storeCacheControl = opts.notFoundCacheControl;
+
+      const entry: MemCacheEntry = {
+        body,
+        status: fresh.status,
+        contentType,
+        cacheControl: storeCacheControl || freshCacheControl || "no-store",
+        freshUntil: 0,
+        staleUntil: 0,
+      };
+      if (storeCacheControl) {
+        const producedAt = Date.now();
+        const ttlMs = parseMaxAgeSeconds(storeCacheControl, 300) * 1000;
+        entry.freshUntil = producedAt + ttlMs;
+        entry.staleUntil = fresh.status === 200 ? producedAt + Math.max(ttlMs, STALE_IF_ERROR_GRACE_MS) : producedAt + ttlMs;
+        memCacheSet(cacheKeyStr, entry);
+        const toStore = responseFromMemEntry(entry, "MISS", opts.endpoint, extra);
+        ctx.waitUntil(cache.put(opts.key, toStore.clone()).catch(() => {}));
+      }
+      return entry;
+    })();
+    inFlightRequests.set(cacheKeyStr, pending);
+  }
+
+  try {
+    const entry = await pending;
+    return responseFromMemEntry(entry, isOwner ? "MISS" : "HIT-COALESCED", opts.endpoint, extra);
+  } catch (error) {
+    if (isD1OutageError(error)) tripD1Circuit();
+    if (memHit && memHit.status === 200 && memHit.staleUntil > Date.now()) {
+      return responseFromMemEntry(memHit, "STALE-ON-ERROR", opts.endpoint, extra, "public, max-age=60, s-maxage=60");
+    }
+    return serviceUnavailableResponse(opts.endpoint, extra);
+  } finally {
+    if (isOwner) inFlightRequests.delete(cacheKeyStr);
+  }
 }
 
 function clean(value: string | null, maxLength = 120) {
@@ -440,6 +808,17 @@ function legacyCategoryForL1Id(l1Id: string): string {
   return LEGACY_CATEGORY_BY_L1[l1Id] || l1Id;
 }
 
+function sanitizeSearchInput(value: string | null | undefined): string {
+  const cleaned = clean(value || "", 120);
+  if (!cleaned) return "";
+  // Strip pure wildcard/punctuation noise so invalid searches don't trigger expensive LIKE scans.
+  const meaningful = cleaned.replace(/[%_*?.,;:'"`~!@#$^&()+={}[\]|\\/<>]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!meaningful) return "";
+  return cleaned;
+}
+
+const EXACT_LM_CODE_RE = /^LM-[A-Z]{2,5}-\d{3,12}$/i;
+
 function appendTaxonomyFilterClause(query: QueryBuild, nodeIds: string[]) {
   const l1Ids = new Set<string>();
   const l2Ids = new Set<string>();
@@ -454,38 +833,51 @@ function appendTaxonomyFilterClause(query: QueryBuild, nodeIds: string[]) {
   const clauses: string[] = [];
   const params: string[] = [];
   if (l1Ids.size > 0) {
-    const list = [...l1Ids];
-    const legacyList = list.map(legacyCategoryForL1Id);
-    const l1Match = list.length === 1 ? "taxonomy_l1_id = ?" : `taxonomy_l1_id IN (${list.map(() => "?").join(", ")})`;
-    const legMatch = legacyList.length === 1 ? "category = ?" : `category IN (${legacyList.map(() => "?").join(", ")})`;
-    clauses.push(`(${l1Match} OR (taxonomy_l1_id IS NULL AND ${legMatch}))`);
-    params.push(...list, ...legacyList);
+    const list = [...l1Ids].sort();
+    clauses.push(list.length === 1 ? "taxonomy_l1_id = ?" : `taxonomy_l1_id IN (${list.map(() => "?").join(", ")})`);
+    params.push(...list);
   }
   if (l2Ids.size > 0) {
-    const list = [...l2Ids];
+    const list = [...l2Ids].sort();
     clauses.push(list.length === 1 ? "taxonomy_l2_id = ?" : `taxonomy_l2_id IN (${list.map(() => "?").join(", ")})`);
     params.push(...list);
   }
   if (l3Ids.size > 0) {
-    const list = [...l3Ids];
+    const list = [...l3Ids].sort();
     clauses.push(list.length === 1 ? "taxonomy_l3_id = ?" : `taxonomy_l3_id IN (${list.map(() => "?").join(", ")})`);
     params.push(...list);
   }
   if (clauses.length > 0) {
-    query.where.push(`(${clauses.join(" OR ")})`);
+    query.where.push(clauses.length === 1 ? clauses[0] : `(${clauses.join(" OR ")})`);
     query.params.push(...params);
     return true;
   }
   return false;
 }
 
-function addOptionalFilters(url: URL, query: QueryBuild, options: { includeSearch?: boolean; includeCategory?: boolean } = {}) {
+type ParsedFilterSpec = {
+  scopeL1Id: string;
+  taxonomyNodeIds: string[];
+  hasUnmappedLegacySub: boolean;
+  canonicalBrands: string[];
+  model: string;
+  search: string;
+  exactProductCode: string;
+  hasLikeSearch: boolean;
+  impossible: boolean;
+};
+
+function addOptionalFilters(
+  url: URL,
+  query: QueryBuild,
+  options: { includeSearch?: boolean; includeCategory?: boolean } = {},
+): ParsedFilterSpec {
   const includeCategory = options.includeCategory !== false;
   const category = clean(url.searchParams.get("category"));
   const subcategory = clean(url.searchParams.get("subcategory"));
   const brand = clean(url.searchParams.get("brand"));
   const model = clean(url.searchParams.get("model"));
-  const search = clean(url.searchParams.get("search"), 180);
+  const rawSearch = options.includeSearch !== false ? sanitizeSearchInput(url.searchParams.get("search")) : "";
 
   const readList = (name: string) => parseJsonArray(url.searchParams.get(name)).filter((value): value is string => typeof value === "string" && value.length > 0).slice(0, 100);
   const rawTaxonomy = readList("taxonomy");
@@ -493,14 +885,19 @@ function addOptionalFilters(url: URL, query: QueryBuild, options: { includeSearc
   const subcategories = readList("subcategories");
   const selectedBrands = readList("brands");
 
+  let scopeL1Id = "";
+  let impossible = false;
+
   if (includeCategory && category) {
     const l1Id = resolveLegacyCategoryToL1Id(category);
     if (l1Id) {
-      query.where.push("(taxonomy_l1_id = ? OR (taxonomy_l1_id IS NULL AND category = ?))");
-      query.params.push(l1Id, legacyCategoryForL1Id(l1Id));
+      scopeL1Id = l1Id;
+      query.where.push("taxonomy_l1_id = ?");
+      query.params.push(l1Id);
     } else {
       query.where.push("category = ?");
       query.params.push(category);
+      impossible = true;
     }
   }
 
@@ -543,6 +940,7 @@ function addOptionalFilters(url: URL, query: QueryBuild, options: { includeSearc
     }
   }
 
+  let hasUnmappedLegacySub = false;
   if (hadTaxonomyInput) {
     if (resolvedTaxonomyIds.size > 0 || unmappedLegacySubPairs.length > 0) {
       const clauses: string[] = [];
@@ -555,6 +953,7 @@ function addOptionalFilters(url: URL, query: QueryBuild, options: { includeSearc
           values.push(...(tempQuery.params as string[]));
         }
       }
+      if (unmappedLegacySubPairs.length > 0) hasUnmappedLegacySub = true;
       for (const [owner, sub] of unmappedLegacySubPairs) {
         const aliases = owner === "Bags" ? BAG_SUBCATEGORY_ALIASES[sub] || [sub] : [sub];
         clauses.push(`(category = ? AND subcategory IN (${aliases.map(() => "?").join(", ")}))`);
@@ -566,40 +965,69 @@ function addOptionalFilters(url: URL, query: QueryBuild, options: { includeSearc
       }
     } else {
       query.where.push("1 = 0");
+      impossible = true;
     }
   } else if (subcategory) {
     const mapped = resolveLegacySubcategoryToTaxonomyIds(category, subcategory);
     if (mapped.length > 0) {
+      for (const id of mapped) resolvedTaxonomyIds.add(id);
       appendTaxonomyFilterClause(query, mapped);
     } else {
+      hasUnmappedLegacySub = true;
       query.where.push("subcategory = ?");
       query.params.push(subcategory);
     }
   }
+
+  const canonicalBrands: string[] = [];
   if (selectedBrands.length || brand) {
-    const brands = [...new Set((selectedBrands.length ? selectedBrands : [brand]).flatMap(brandFilterValues))];
-    if (brands.length > 1) {
-      query.where.push(`brand IN (${brands.map(() => "?").join(", ")})`);
-      query.params.push(...brands);
-    } else if (brands.length === 1) {
+    const rawBrandInputs = selectedBrands.length ? selectedBrands : [brand];
+    const canonSet = new Set<string>();
+    for (const b of rawBrandInputs) {
+      const c = canonicalBrand(b);
+      if (c) canonSet.add(c);
+    }
+    canonicalBrands.push(...[...canonSet].sort());
+    const expandedBrands = [...new Set(rawBrandInputs.flatMap(brandFilterValues))].sort();
+    if (expandedBrands.length > 1) {
+      query.where.push(`brand IN (${expandedBrands.map(() => "?").join(", ")})`);
+      query.params.push(...expandedBrands);
+    } else if (expandedBrands.length === 1) {
       query.where.push("brand = ?");
-      query.params.push(brands[0]);
+      query.params.push(expandedBrands[0]);
     }
   }
   if (model) {
     query.where.push("model = ?");
     query.params.push(model);
   }
-  if (options.includeSearch !== false && search) {
-    if (/^LM-[A-Z]{2,5}-\d{3,6}$/i.test(search)) {
+
+  let exactProductCode = "";
+  let hasLikeSearch = false;
+  if (rawSearch) {
+    if (EXACT_LM_CODE_RE.test(rawSearch)) {
+      exactProductCode = rawSearch.toUpperCase();
       query.where.push("product_code = ?");
-      query.params.push(search.toUpperCase());
+      query.params.push(exactProductCode);
     } else {
-      const like = `%${search.replace(/[%_]/g, " ")}%`;
+      hasLikeSearch = true;
+      const like = `%${rawSearch.replace(/[%_]/g, " ")}%`;
       query.where.push("(product_code LIKE ? OR title LIKE ? OR brand LIKE ? OR model LIKE ?)");
       query.params.push(like, like, like, like);
     }
   }
+
+  return {
+    scopeL1Id,
+    taxonomyNodeIds: [...resolvedTaxonomyIds].sort(),
+    hasUnmappedLegacySub,
+    canonicalBrands,
+    model,
+    search: rawSearch,
+    exactProductCode,
+    hasLikeSearch,
+    impossible,
+  };
 }
 
 function whereSql(query: QueryBuild) {
@@ -613,45 +1041,488 @@ function qualifyWhereForJoin(clause: string): string {
   return clause.replace(PRODUCTS_COLUMN_RE, "p.$1");
 }
 
-async function getCachedCount(ctx: ExecutionCtx, env: Env, origin: string, where: string, params: unknown[]): Promise<number> {
-  const cache = (caches as CloudflareCacheStorage).default;
-  const sig = JSON.stringify([CACHE_SCHEMA_VERSION, where, params]);
-  const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(sig));
-  const hash = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
-  const key = new Request(`${origin}/__internal/count/${hash}`, { method: "GET" });
-  const hit = await cache.match(key);
-  if (hit) {
-    const data = await hit.json().catch(() => null) as { total?: number } | null;
-    if (data && typeof data.total === "number") return data.total;
+function legacyCategoriesFromTaxonomyCounts(taxonomyCounts: Record<string, number>): Array<{ value: string; count: number }> {
+  const rows: Array<{ value: string; count: number }> = [];
+  for (const [l1Id, legacyName] of Object.entries(LEGACY_CATEGORY_BY_L1)) {
+    const count = Number(taxonomyCounts[l1Id] || 0);
+    if (count > 0) rows.push({ value: legacyName, count });
   }
-  const totalRow = await env.DB
-    .prepare(`SELECT COUNT(*) AS total FROM products ${where}`)
-    .bind(...params)
-    .first<{ total: number }>();
-  const total = Number(totalRow?.total || 0);
-  const stored = jsonCached({ total }, CACHE_COUNT);
-  ctx.waitUntil(cache.put(key, stored.clone()));
-  return total;
+  return rows.sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
 }
 
-async function listProducts(ctx: ExecutionCtx, env: Env, url: URL, options: { latest?: boolean } = {}) {
+function sortedBrandEntriesFromRecord(map: Record<string, number> | undefined): Array<{ value: string; count: number }> {
+  if (!map) return [];
+  return Object.entries(map)
+    .filter(([, count]) => Number(count) > 0)
+    .map(([value, count]) => ({ value, count: Number(count) }))
+    .sort((a, b) => a.value.localeCompare(b.value));
+}
+
+async function rebuildGlobalStatsSnapshot(env: Env, catalogEpoch: string): Promise<GlobalStatsSnapshot> {
+  // Only 2 covering-index aggregations (never scans product_seo_content, descriptions, or dead columns).
+  const [taxonomyRows, brandRows] = await Promise.all([
+    env.DB
+      .prepare(
+        "SELECT taxonomy_l1_id, taxonomy_l2_id, taxonomy_l3_id, COUNT(*) AS count " +
+        "FROM products WHERE status = ? AND is_active = ? " +
+        "GROUP BY taxonomy_l1_id, taxonomy_l2_id, taxonomy_l3_id",
+      )
+      .bind("published", 1)
+      .all<{ taxonomy_l1_id: string | null; taxonomy_l2_id: string | null; taxonomy_l3_id: string | null; count: number }>(),
+    env.DB
+      .prepare(
+        "SELECT taxonomy_l1_id, brand, COUNT(*) AS count " +
+        "FROM products WHERE status = ? AND is_active = ? AND brand IS NOT NULL AND brand != '' " +
+        "GROUP BY taxonomy_l1_id, brand",
+      )
+      .bind("published", 1)
+      .all<{ taxonomy_l1_id: string | null; brand: string | null; count: number }>(),
+  ]);
+
+  let totalPublished = 0;
+  const taxonomyCounts: Record<string, number> = {};
+  for (const row of taxonomyRows.results || []) {
+    const count = Number(row.count || 0);
+    if (count <= 0) continue;
+    totalPublished += count;
+    if (row.taxonomy_l1_id) taxonomyCounts[row.taxonomy_l1_id] = (taxonomyCounts[row.taxonomy_l1_id] || 0) + count;
+    if (row.taxonomy_l2_id) taxonomyCounts[row.taxonomy_l2_id] = (taxonomyCounts[row.taxonomy_l2_id] || 0) + count;
+    if (row.taxonomy_l3_id) taxonomyCounts[row.taxonomy_l3_id] = (taxonomyCounts[row.taxonomy_l3_id] || 0) + count;
+  }
+
+  const brandCountsAll: Record<string, number> = {};
+  const brandCountsByL1: Record<string, Record<string, number>> = {};
+  for (const row of brandRows.results || []) {
+    const count = Number(row.count || 0);
+    if (count <= 0) continue;
+    const canon = canonicalBrand(row.brand);
+    if (!canon) continue;
+    brandCountsAll[canon] = (brandCountsAll[canon] || 0) + count;
+    if (row.taxonomy_l1_id) {
+      const bucket = brandCountsByL1[row.taxonomy_l1_id] || (brandCountsByL1[row.taxonomy_l1_id] = {});
+      bucket[canon] = (bucket[canon] || 0) + count;
+    }
+  }
+
+  const updatedAt = new Date().toISOString();
+  const snapshot: GlobalStatsSnapshot = {
+    totalPublished,
+    taxonomyCounts,
+    brandCountsAll,
+    brandCountsByL1,
+    epoch: catalogEpoch,
+    updatedAt,
+  };
+
+  try {
+    await env.DB
+      .prepare(
+        "INSERT INTO catalog_stats_cache (stat_key, payload, epoch, updated_at) VALUES ('global_snapshot', ?, ?, ?) " +
+        "ON CONFLICT(stat_key) DO UPDATE SET payload = excluded.payload, epoch = excluded.epoch, updated_at = excluded.updated_at",
+      )
+      .bind(JSON.stringify(snapshot), catalogEpoch, updatedAt)
+      .run?.();
+  } catch {
+    // Graceful fallback before migration 0006 or in minimal mocks.
+  }
+
+  memGlobalStats = { snapshot, checkedAt: Date.now() };
+  return snapshot;
+}
+
+async function getGlobalStatsSnapshot(env: Env, catalogEpoch: string): Promise<GlobalStatsSnapshot> {
+  const now = Date.now();
+  if (
+    memGlobalStats &&
+    memGlobalStats.snapshot.epoch === catalogEpoch &&
+    now - memGlobalStats.checkedAt < GLOBAL_STATS_MEM_TTL_MS
+  ) {
+    return memGlobalStats.snapshot;
+  }
+
+  if (isD1CircuitOpen(now) && memGlobalStats) {
+    return memGlobalStats.snapshot;
+  }
+
+  if (globalStatsInFlight) return globalStatsInFlight;
+
+  globalStatsInFlight = (async () => {
+    try {
+      // Cold isolate fast path: 1-row lookup in catalog_stats_cache.
+      try {
+        const cachedRow = await env.DB
+          .prepare("SELECT payload, epoch, updated_at FROM catalog_stats_cache WHERE stat_key = 'global_snapshot' LIMIT 1")
+          .first<{ payload?: string; epoch?: string; updated_at?: string }>();
+        if (cachedRow?.payload) {
+          const parsed = JSON.parse(cachedRow.payload) as Partial<GlobalStatsSnapshot>;
+          if (
+            typeof parsed.totalPublished === "number" &&
+            parsed.taxonomyCounts &&
+            parsed.brandCountsAll &&
+            parsed.brandCountsByL1
+          ) {
+            const snapshot: GlobalStatsSnapshot = {
+              totalPublished: parsed.totalPublished,
+              taxonomyCounts: parsed.taxonomyCounts,
+              brandCountsAll: parsed.brandCountsAll,
+              brandCountsByL1: parsed.brandCountsByL1,
+              epoch: cachedRow.epoch || parsed.epoch || catalogEpoch,
+              updatedAt: cachedRow.updated_at || parsed.updatedAt || new Date().toISOString(),
+            };
+            // Accept the persisted snapshot whenever it has valid data; update its tracked epoch
+            // so warm isolate checks match `catalogEpoch` immediately without rebuilding.
+            snapshot.epoch = catalogEpoch;
+            memGlobalStats = { snapshot, checkedAt: Date.now() };
+            return snapshot;
+          }
+        }
+      } catch (err) {
+        if (isD1OutageError(err)) throw err;
+        // Table may not exist yet before migration 0006 -> fall through to rebuild.
+      }
+
+      return await rebuildGlobalStatsSnapshot(env, catalogEpoch);
+    } catch (error) {
+      if (isD1OutageError(error)) tripD1Circuit();
+      if (memGlobalStats) return memGlobalStats.snapshot;
+      throw error;
+    } finally {
+      globalStatsInFlight = null;
+    }
+  })();
+
+  return globalStatsInFlight;
+}
+
+type StatsProductTuple = {
+  status?: string | null;
+  is_active?: number | null;
+  taxonomy_l1_id?: string | null;
+  taxonomy_l2_id?: string | null;
+  taxonomy_l3_id?: string | null;
+  brand?: string | null;
+};
+
+function adjustCountRecord(map: Record<string, number>, key: string | null | undefined, delta: number): void {
+  if (!key) return;
+  const next = (map[key] || 0) + delta;
+  if (next <= 0) delete map[key];
+  else map[key] = next;
+}
+
+async function applyIncrementalStatsDelta(
+  env: Env,
+  previous: StatsProductTuple | null,
+  next: StatsProductTuple | null,
+  epoch: string,
+): Promise<void> {
+  const wasPublic = Boolean(previous && previous.status === "published" && Number(previous.is_active) === 1);
+  const isPublic = Boolean(next && next.status === "published" && Number(next.is_active) === 1);
+  if (!wasPublic && !isPublic) return;
+
+  // Read existing 1-row snapshot if present; if absent, skip (lazy rebuild will populate on next read).
+  let snapshot: GlobalStatsSnapshot | null = memGlobalStats?.snapshot
+    ? JSON.parse(JSON.stringify(memGlobalStats.snapshot)) as GlobalStatsSnapshot
+    : null;
+  if (!snapshot) {
+    try {
+      const row = await env.DB
+        .prepare("SELECT payload, epoch, updated_at FROM catalog_stats_cache WHERE stat_key = 'global_snapshot' LIMIT 1")
+        .first<{ payload?: string; epoch?: string; updated_at?: string }>();
+      if (row?.payload) {
+        snapshot = JSON.parse(row.payload) as GlobalStatsSnapshot;
+      }
+    } catch {
+      return;
+    }
+  }
+  if (!snapshot) return;
+
+  const applyTuple = (item: StatsProductTuple, delta: number) => {
+    snapshot!.totalPublished = Math.max(0, snapshot!.totalPublished + delta);
+    adjustCountRecord(snapshot!.taxonomyCounts, item.taxonomy_l1_id, delta);
+    adjustCountRecord(snapshot!.taxonomyCounts, item.taxonomy_l2_id, delta);
+    adjustCountRecord(snapshot!.taxonomyCounts, item.taxonomy_l3_id, delta);
+    const canon = canonicalBrand(item.brand);
+    if (canon) {
+      adjustCountRecord(snapshot!.brandCountsAll, canon, delta);
+      if (item.taxonomy_l1_id) {
+        const l1Bucket = snapshot!.brandCountsByL1[item.taxonomy_l1_id] || (snapshot!.brandCountsByL1[item.taxonomy_l1_id] = {});
+        adjustCountRecord(l1Bucket, canon, delta);
+      }
+    }
+  };
+
+  if (wasPublic && previous) applyTuple(previous, -1);
+  if (isPublic && next) applyTuple(next, +1);
+
+  const nowIso = new Date().toISOString();
+  snapshot.epoch = epoch;
+  snapshot.updatedAt = nowIso;
+
+  try {
+    await env.DB
+      .prepare(
+        "INSERT INTO catalog_stats_cache (stat_key, payload, epoch, updated_at) VALUES ('global_snapshot', ?, ?, ?) " +
+        "ON CONFLICT(stat_key) DO UPDATE SET payload = excluded.payload, epoch = excluded.epoch, updated_at = excluded.updated_at",
+      )
+      .bind(JSON.stringify(snapshot), epoch, nowIso)
+      .run?.();
+  } catch {
+    // Ignore if catalog_stats_cache absent in minimal mock.
+  }
+  memGlobalStats = { snapshot, checkedAt: Date.now() };
+}
+
+function resolveExactCountFromSnapshot(snapshot: GlobalStatsSnapshot, spec: ParsedFilterSpec): number | null {
+  if (spec.impossible) return 0;
+  if (spec.hasUnmappedLegacySub || spec.model || spec.search) return null;
+
+  const hasBrands = spec.canonicalBrands.length > 0;
+  const hasTaxonomy = spec.taxonomyNodeIds.length > 0;
+
+  // 1. Unfiltered catalogue
+  if (!spec.scopeL1Id && !hasTaxonomy && !hasBrands) {
+    return snapshot.totalPublished;
+  }
+
+  // 2. Single L1 category only
+  if (spec.scopeL1Id && !hasTaxonomy && !hasBrands) {
+    return snapshot.taxonomyCounts[spec.scopeL1Id] || 0;
+  }
+
+  // 3. Taxonomy filter(s) only (with optional L1 scope), no brand/search
+  if (hasTaxonomy && !hasBrands) {
+    const selectedSet = new Set<string>();
+    for (const id of spec.taxonomyNodeIds) {
+      const node = getTaxonomyNode(id);
+      if (!node) continue;
+      if (spec.scopeL1Id && node.l1Id !== spec.scopeL1Id) continue;
+      selectedSet.add(node.id);
+    }
+    if (selectedSet.size === 0) return 0;
+    // Remove descendants whose ancestor is already selected so partitions are strictly disjoint.
+    let total = 0;
+    for (const id of selectedSet) {
+      const node = getTaxonomyNode(id);
+      if (!node) continue;
+      if (node.level === 2 && selectedSet.has(node.l1Id)) continue;
+      if (node.level === 3 && (selectedSet.has(node.l1Id) || (node.l2Id && selectedSet.has(node.l2Id)))) continue;
+      total += snapshot.taxonomyCounts[id] || 0;
+    }
+    return total;
+  }
+
+  // 4. Single brand only (unscoped or single L1 scope), no L2/L3 taxonomy
+  if (hasBrands && spec.canonicalBrands.length === 1 && !hasTaxonomy) {
+    const targetBrand = spec.canonicalBrands[0];
+    if (spec.scopeL1Id) {
+      return snapshot.brandCountsByL1[spec.scopeL1Id]?.[targetBrand] || 0;
+    }
+    return snapshot.brandCountsAll[targetBrand] || 0;
+  }
+
+  return null;
+}
+
+async function getCachedCount(
+  ctx: ExecutionCtx,
+  env: Env,
+  origin: string,
+  where: string,
+  params: unknown[],
+  cacheVersion: string,
+  spec?: ParsedFilterSpec,
+): Promise<number> {
+  if (spec) {
+    if (spec.impossible) return 0;
+    const snapshot = await getGlobalStatsSnapshot(env, cacheVersion);
+    const exact = resolveExactCountFromSnapshot(snapshot, spec);
+    if (exact !== null) return exact;
+  }
+
+  const sig = JSON.stringify([cacheVersion, where, params]);
+  const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(sig));
+  const hash = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
+  const countUrl = `${origin}/__internal/count/${hash}`;
+  const now = Date.now();
+
+  // Layer 1: In-isolate MemCache (independent of page, pageSize, sort)
+  const memHit = memCacheGet(countUrl);
+  if (memHit && memHit.freshUntil > now) {
+    try {
+      const parsed = JSON.parse(memHit.body) as { total?: number };
+      if (typeof parsed.total === "number") return parsed.total;
+    } catch {
+      // ignore malformed
+    }
+  }
+
+  // Layer 2: Cloudflare Cache API
+  const cache = (caches as CloudflareCacheStorage).default;
+  const key = new Request(countUrl, { method: "GET" });
+  const hit = await cache.match(key).catch(() => undefined);
+  if (hit) {
+    const data = await hit.json().catch(() => null) as { total?: number } | null;
+    if (data && typeof data.total === "number") {
+      const ttlMs = parseMaxAgeSeconds(CACHE_COUNT, 600) * 1000;
+      memCacheSet(countUrl, {
+        body: JSON.stringify({ total: data.total }),
+        status: 200,
+        contentType: "application/json; charset=utf-8",
+        cacheControl: CACHE_COUNT,
+        freshUntil: now + ttlMs,
+        staleUntil: now + STALE_IF_ERROR_GRACE_MS,
+      });
+      return data.total;
+    }
+  }
+
+  if (isD1CircuitOpen(now) && memHit && memHit.staleUntil > now) {
+    const parsed = JSON.parse(memHit.body) as { total?: number };
+    if (typeof parsed.total === "number") return parsed.total;
+  }
+
+  // Singleflight for dynamic COUNT queries
+  let pending = inFlightRequests.get(countUrl);
+  let isOwner = false;
+  if (!pending) {
+    isOwner = true;
+    pending = (async () => {
+      const totalRow = await env.DB
+        .prepare(`SELECT COUNT(*) AS total FROM products ${where}`)
+        .bind(...params)
+        .first<{ total: number }>();
+      const total = Number(totalRow?.total || 0);
+      const body = JSON.stringify({ total });
+      const producedAt = Date.now();
+      const ttlMs = parseMaxAgeSeconds(CACHE_COUNT, 600) * 1000;
+      const entry: MemCacheEntry = {
+        body,
+        status: 200,
+        contentType: "application/json; charset=utf-8",
+        cacheControl: CACHE_COUNT,
+        freshUntil: producedAt + ttlMs,
+        staleUntil: producedAt + STALE_IF_ERROR_GRACE_MS,
+      };
+      memCacheSet(countUrl, entry);
+      const stored = jsonCached({ total }, CACHE_COUNT);
+      ctx.waitUntil(cache.put(key, stored.clone()).catch(() => {}));
+      return entry;
+    })();
+    inFlightRequests.set(countUrl, pending);
+  }
+
+  try {
+    const entry = await pending;
+    const parsed = JSON.parse(entry.body) as { total?: number };
+    return Number(parsed.total || 0);
+  } catch (error) {
+    if (isD1OutageError(error)) tripD1Circuit();
+    if (memHit && memHit.staleUntil > Date.now()) {
+      const parsed = JSON.parse(memHit.body) as { total?: number };
+      if (typeof parsed.total === "number") return parsed.total;
+    }
+    throw error;
+  } finally {
+    if (isOwner) inFlightRequests.delete(countUrl);
+  }
+}
+
+async function listProducts(ctx: ExecutionCtx, env: Env, url: URL, cacheVersion: string, options: { latest?: boolean } = {}) {
   const page = positiveInt(url.searchParams.get("page"), 1, 100000);
   const pageSize = positiveInt(url.searchParams.get("pageSize"), 24, 50);
   const query = baseWhere();
-  addOptionalFilters(url, query, { includeSearch: !options.latest });
+  const spec = addOptionalFilters(url, query, { includeSearch: !options.latest });
+
+  if (spec.impossible) {
+    return jsonCached({ products: [], total: 0, page: 1, pageSize, totalPages: 1 }, options.latest ? CACHE_LATEST : CACHE_CATALOG);
+  }
+
+  // Fast path: exact LM product code search -> 1 PK lookup, 0 COUNT(*) query!
+  if (spec.exactProductCode && !options.latest) {
+    const qualifiedWhere = `WHERE ${query.where.map(qualifyWhereForJoin).join(" AND ")}`;
+    const matched = await env.DB
+      .prepare(
+        `SELECT ${LIGHT_QUALIFIED}, seo.display_title AS seo_display_title ` +
+        `FROM products p ` +
+        `LEFT JOIN product_seo_content seo ON seo.product_code = p.product_code ` +
+        `${qualifiedWhere} LIMIT 1`,
+      )
+      .bind(...query.params)
+      .all();
+    const rows = matched.results || [];
+    return jsonCached(
+      {
+        products: rows,
+        total: rows.length,
+        page: 1,
+        pageSize,
+        totalPages: 1,
+      },
+      CACHE_CATALOG,
+    );
+  }
+
   const where = whereSql(query);
 
-  const total = await getCachedCount(ctx, env, url.origin, where, query.params);
+  // For /latest, resolve total from precomputed global_snapshot (0 extra D1 COUNT queries).
+  // For /catalog, getCachedCount also resolves all common filters from global_snapshot (0/1 D1 read).
+  let total: number;
+  if (options.latest) {
+    const snapshot = await getGlobalStatsSnapshot(env, cacheVersion);
+    total = resolveExactCountFromSnapshot(snapshot, spec) ?? snapshot.totalPublished;
+  } else {
+    total = await getCachedCount(ctx, env, url.origin, where, query.params, cacheVersion, spec);
+  }
+
+  if (total === 0) {
+    return jsonCached({ products: [], total: 0, page: 1, pageSize, totalPages: 1 }, options.latest ? CACHE_LATEST : CACHE_CATALOG);
+  }
+
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const safePage = Math.min(page, totalPages);
   const safeOffset = (safePage - 1) * pageSize;
 
-  // LEFT JOIN product_seo_content so list cards can prefer the cleaned
-  // display_title when an approved SEO row exists. Only ONE extra column is
-  // exposed (seo_display_title) to keep list payloads small.
+  const direction = !options.latest && url.searchParams.get("sort") === "oldest" ? "ASC" : "DESC";
+  const bareSort = `ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) ${direction}, product_code ${direction}`;
+  const qualifiedSort = `ORDER BY COALESCE(NULLIF(p.imported_at, ''), p.created_at) ${direction}, p.product_code ${direction}`;
+
+  // Deep pagination optimization: when skipping >= 48 rows without LIKE search,
+  // scan ONLY `product_code` via covering index first, then hydrate the final 24 rows by PK.
+  if (safeOffset >= 48 && !spec.hasLikeSearch) {
+    const codeRows = await env.DB
+      .prepare(`SELECT product_code FROM products ${where} ${bareSort} LIMIT ? OFFSET ?`)
+      .bind(...query.params, pageSize, safeOffset)
+      .all<{ product_code: string }>();
+    const codes = (codeRows.results || []).map((r) => r.product_code).filter(Boolean);
+    if (codes.length === 0) {
+      return jsonCached({ products: [], total, page: safePage, pageSize, totalPages }, options.latest ? CACHE_LATEST : CACHE_CATALOG);
+    }
+    const hydrated = await env.DB
+      .prepare(
+        `SELECT ${LIGHT_QUALIFIED}, seo.display_title AS seo_display_title ` +
+        `FROM products p ` +
+        `LEFT JOIN product_seo_content seo ON seo.product_code = p.product_code ` +
+        `WHERE p.product_code IN (${codes.map(() => "?").join(", ")})`,
+      )
+      .bind(...codes)
+      .all<{ product_code: string }>();
+    const byCode = new Map((hydrated.results || []).map((r) => [r.product_code, r]));
+    const ordered = codes.map((c) => byCode.get(c)).filter(Boolean);
+    return jsonCached(
+      {
+        products: ordered,
+        total,
+        page: safePage,
+        pageSize,
+        totalPages,
+      },
+      options.latest ? CACHE_LATEST : CACHE_CATALOG,
+    );
+  }
+
   const qualifiedWhere = where ? `WHERE ${query.where.map(qualifyWhereForJoin).join(" AND ")}` : "";
-  const direction = url.searchParams.get("sort") === "oldest" ? "ASC" : "DESC";
-  const qualifiedSort = options.latest ? SORT_SQL.replace(PRODUCTS_COLUMN_RE, "p.$1") : `ORDER BY COALESCE(NULLIF(p.imported_at, ''), p.created_at) ${direction}, p.product_code ${direction}`;
   const products = await env.DB
     .prepare(
       `SELECT ${LIGHT_QUALIFIED}, seo.display_title AS seo_display_title ` +
@@ -670,13 +1541,13 @@ async function listProducts(ctx: ExecutionCtx, env: Env, url: URL, options: { la
       pageSize,
       totalPages,
     },
-    CACHE_CATALOG,
+    options.latest ? CACHE_LATEST : CACHE_CATALOG,
   );
 }
 
 async function relatedProducts(env: Env, code: string) {
   const source = await env.DB.prepare(
-    "SELECT category, subcategory, taxonomy_id, taxonomy_l1_id, taxonomy_l2_id, taxonomy_l3_id, brand FROM products WHERE product_code = ? AND status = 'published' AND is_active = 1",
+    "SELECT category, subcategory, taxonomy_id, taxonomy_l1_id, taxonomy_l2_id, taxonomy_l3_id, brand FROM products WHERE product_code = ? AND status = 'published' AND is_active = 1 LIMIT 1",
   ).bind(code).first<{
     category: string;
     subcategory: string | null;
@@ -688,8 +1559,6 @@ async function relatedProducts(env: Env, code: string) {
   }>();
   if (!source) return jsonCached({ products: [] }, CACHE_PRODUCT_404);
 
-  const category = clean(source.category, 120);
-  const subcategory = clean(source.subcategory, 120);
   const taxonomyId = clean(source.taxonomy_id, 120);
   const taxonomyL1Id = clean(source.taxonomy_l1_id, 120);
   const taxonomyL2Id = clean(source.taxonomy_l2_id, 120);
@@ -708,73 +1577,47 @@ async function relatedProducts(env: Env, code: string) {
   };
 
   if (taxonomyId) {
-    // Tier 1: same Taxonomy V1.0 leaf + brand
+    // Tier 1: same Taxonomy V1.0 leaf + brand (covering index: idx_products_visible_tax_id_brand_date_sort)
     if (brand) {
       const t1 = await env.DB.prepare(
         `SELECT product_code FROM products
-         WHERE status = 'published' AND is_active = 1 AND taxonomy_id = ? AND brand = ? AND product_code <> ?
-         ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC LIMIT 6`,
-      ).bind(taxonomyId, brand, code).all<{ product_code: string }>();
+         WHERE status = 'published' AND is_active = 1 AND taxonomy_id = ? AND brand = ?
+         ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC LIMIT 7`,
+      ).bind(taxonomyId, brand).all<{ product_code: string }>();
       appendRows(t1.results);
     }
 
-    // Tier 2: same Taxonomy V1.0 leaf
+    // Tier 2: same Taxonomy V1.0 leaf (covering index: idx_products_visible_tax_id_date_sort)
+    // Fetching `6 + seen.size` from the covering index and filtering `seen` in JS avoids
+    // dynamic `NOT IN (?, ...)` query shapes and guarantees a pure index-only range stop.
     if (picked.length < 6) {
-      const exclude = [code, ...picked];
       const t2 = await env.DB.prepare(
         `SELECT product_code FROM products
-         WHERE status = 'published' AND is_active = 1 AND taxonomy_id = ? AND product_code NOT IN (${exclude.map(() => "?").join(", ")})
+         WHERE status = 'published' AND is_active = 1 AND taxonomy_id = ?
          ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC LIMIT ?`,
-      ).bind(taxonomyId, ...exclude, 6 - picked.length).all<{ product_code: string }>();
+      ).bind(taxonomyId, 6 + seen.size).all<{ product_code: string }>();
       appendRows(t2.results);
     }
 
-    // Tier 3: same Taxonomy V1.0 L2 branch
-    if (picked.length < 6 && taxonomyL2Id) {
-      const exclude = [code, ...picked];
+    // Tier 3: same Taxonomy V1.0 L2 branch (covering index: idx_products_visible_tax_l2_date_sort)
+    // Skip when taxonomy_id === taxonomy_l2_id (terminal L2 leaf already scanned in Tier 2!).
+    if (picked.length < 6 && taxonomyL2Id && taxonomyL2Id !== taxonomyId) {
       const t3 = await env.DB.prepare(
         `SELECT product_code FROM products
-         WHERE status = 'published' AND is_active = 1 AND taxonomy_l2_id = ? AND product_code NOT IN (${exclude.map(() => "?").join(", ")})
+         WHERE status = 'published' AND is_active = 1 AND taxonomy_l2_id = ?
          ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC LIMIT ?`,
-      ).bind(taxonomyL2Id, ...exclude, 6 - picked.length).all<{ product_code: string }>();
+      ).bind(taxonomyL2Id, 6 + seen.size).all<{ product_code: string }>();
       appendRows(t3.results);
-    }
-  } else {
-    // Fallback for unclassified items: legacy subcategory + brand
-    if (subcategory && brand) {
-      const t1 = await env.DB.prepare(
-        `SELECT product_code FROM products
-         WHERE status = 'published' AND is_active = 1 AND category = ? AND subcategory = ? AND brand = ? AND product_code <> ?
-         ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC LIMIT 6`,
-      ).bind(category, subcategory, brand, code).all<{ product_code: string }>();
-      appendRows(t1.results);
-    }
-
-    if (picked.length < 6 && subcategory) {
-      const exclude = [code, ...picked];
-      const t2 = await env.DB.prepare(
-        `SELECT product_code FROM products
-         WHERE status = 'published' AND is_active = 1 AND category = ? AND subcategory = ? AND product_code NOT IN (${exclude.map(() => "?").join(", ")})
-         ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC LIMIT ?`,
-      ).bind(category, subcategory, ...exclude, 6 - picked.length).all<{ product_code: string }>();
-      appendRows(t2.results);
     }
   }
 
-  // Final tier: same L1 category fallback
-  if (picked.length < 6) {
-    const exclude = [code, ...picked];
-    const t4 = taxonomyL1Id
-      ? await env.DB.prepare(
-          `SELECT product_code FROM products
-           WHERE status = 'published' AND is_active = 1 AND taxonomy_l1_id = ? AND product_code NOT IN (${exclude.map(() => "?").join(", ")})
-           ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC LIMIT ?`,
-        ).bind(taxonomyL1Id, ...exclude, 6 - picked.length).all<{ product_code: string }>()
-      : await env.DB.prepare(
-          `SELECT product_code FROM products
-           WHERE status = 'published' AND is_active = 1 AND category = ? AND product_code NOT IN (${exclude.map(() => "?").join(", ")})
-           ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC LIMIT ?`,
-        ).bind(category, ...exclude, 6 - picked.length).all<{ product_code: string }>();
+  // Final tier: same L1 category fallback (covering index: idx_products_visible_tax_l1_date_sort)
+  if (picked.length < 6 && taxonomyL1Id) {
+    const t4 = await env.DB.prepare(
+      `SELECT product_code FROM products
+       WHERE status = 'published' AND is_active = 1 AND taxonomy_l1_id = ?
+       ORDER BY COALESCE(NULLIF(imported_at, ''), created_at) DESC, product_code DESC LIMIT ?`,
+    ).bind(taxonomyL1Id, 6 + seen.size).all<{ product_code: string }>();
     appendRows(t4.results);
   }
 
@@ -1002,14 +1845,11 @@ function sitemapLastModified(row: SitemapProductRow) {
   return clean(row.updated_at || "", 80) || clean(row.imported_at || "", 80) || clean(row.created_at || "", 80) || null;
 }
 
-async function sitemapProducts(env: Env, url: URL) {
+async function sitemapProducts(env: Env, url: URL, cacheVersion: string) {
   const pageSize = positiveInt(url.searchParams.get("pageSize"), 1000, 1000);
   if (url.searchParams.get("meta") === "1") {
-    const totalRow = await env.DB
-      .prepare("SELECT COUNT(*) AS total FROM products WHERE status = ? AND is_active = ?")
-      .bind("published", 1)
-      .first<{ total: number }>();
-    const total = Number(totalRow?.total || 0);
+    const snapshot = await getGlobalStatsSnapshot(env, cacheVersion);
+    const total = snapshot.totalPublished;
     const totalPages = Math.max(1, Math.ceil(total / pageSize));
     return jsonCached({ total, pageSize, totalPages }, CACHE_SITEMAP_PRODUCTS);
   }
@@ -1143,66 +1983,48 @@ function buildSeoContentBundle(row: SeoContentRow) {
   };
 }
 
-async function distinctValues(env: Env, column: string, category: string) {
-  const query = baseWhere();
-  if (category) {
-    const l1Id = resolveLegacyCategoryToL1Id(category);
-    if (l1Id) {
-      query.where.push("(taxonomy_l1_id = ? OR (taxonomy_l1_id IS NULL AND category = ?))");
-      query.params.push(l1Id, legacyCategoryForL1Id(l1Id));
-    } else {
-      query.where.push("category = ?");
-      query.params.push(category);
-    }
-  }
-  query.where.push(`${column} IS NOT NULL`);
-  query.where.push(`${column} != ''`);
-  const rows = await env.DB
-    .prepare(`SELECT ${column} AS value, COUNT(*) AS count FROM products ${whereSql(query)} GROUP BY ${column} ORDER BY count DESC, value ASC`)
-    .bind(...query.params)
-    .all<{ value: string; count: number }>();
-  return (rows.results || []).map((row) => ({ value: row.value, count: row.count }));
-}
+async function filters(env: Env, url: URL, cacheVersion: string) {
+  // Always read global taxonomyCounts & derived categories from the precomputed 1-row snapshot
+  // (0 D1 reads in warm isolate, 1 D1 read in cold isolate).
+  // Dead legacy SQL aggregations (`GROUP BY category`, `GROUP BY subcategory`, `GROUP BY model`)
+  // are completely removed (eliminates >2.8M rows read/day).
+  const snapshot = await getGlobalStatsSnapshot(env, cacheVersion);
+  const taxonomyCounts = snapshot.taxonomyCounts;
+  const categories = legacyCategoriesFromTaxonomyCounts(taxonomyCounts);
 
-async function filters(env: Env, url: URL) {
-  const category = clean(url.searchParams.get("category"));
-  const [categoriesRows, taxonomyRows, subcategories, models] = await Promise.all([
-    env.DB
-      .prepare("SELECT category AS value, COUNT(*) AS count FROM products WHERE status = ? AND is_active = ? AND category IS NOT NULL AND category != '' GROUP BY category ORDER BY count DESC, value ASC")
-      .bind("published", 1)
-      .all<{ value: string; count: number }>(),
-    env.DB
-      .prepare("SELECT taxonomy_l1_id, taxonomy_l2_id, taxonomy_l3_id, COUNT(*) AS count FROM products WHERE status = ? AND is_active = ? GROUP BY taxonomy_l1_id, taxonomy_l2_id, taxonomy_l3_id")
-      .bind("published", 1)
-      .all<{ taxonomy_l1_id: string | null; taxonomy_l2_id: string | null; taxonomy_l3_id: string | null; count: number }>(),
-    distinctValues(env, "subcategory", category),
-    distinctValues(env, "model", category),
-  ]);
-
-  const taxonomyCounts: Record<string, number> = {};
-  for (const row of taxonomyRows.results || []) {
-    const count = Number(row.count || 0);
-    if (count <= 0) continue;
-    if (row.taxonomy_l1_id) taxonomyCounts[row.taxonomy_l1_id] = (taxonomyCounts[row.taxonomy_l1_id] || 0) + count;
-    if (row.taxonomy_l2_id) taxonomyCounts[row.taxonomy_l2_id] = (taxonomyCounts[row.taxonomy_l2_id] || 0) + count;
-    if (row.taxonomy_l3_id) taxonomyCounts[row.taxonomy_l3_id] = (taxonomyCounts[row.taxonomy_l3_id] || 0) + count;
-  }
-
-  const categories = (categoriesRows.results || []).map((row) => ({ value: row.value, count: row.count }));
   const brandQuery = baseWhere();
   const brandUrl = new URL(url);
-  brandUrl.searchParams.delete("brand"); brandUrl.searchParams.delete("brands");
-  addOptionalFilters(brandUrl, brandQuery);
-  brandQuery.where.push("brand IS NOT NULL", "brand != ''");
-  const brandRows = await env.DB.prepare(`SELECT brand AS value, COUNT(*) AS count FROM products ${whereSql(brandQuery)} GROUP BY brand`).bind(...brandQuery.params).all<{ value: string; count: number }>();
-  const brands = brandRows.results || [];
-  const cleanSubcategories = aggregateCanonicalCounts(
-    subcategories,
-    (value) => canonicalSubcategory(category, value),
-    category === "Bags" ? BAG_SUBCATEGORY_ORDER : [],
-  );
-  const cleanBrands = aggregateCanonicalCounts(brands, canonicalBrand);
-  const cleanModels = aggregateCanonicalCounts(models, (value) => (isVisibleFilterValue(value) ? clean(value, 200) : ""));
+  brandUrl.searchParams.delete("brand");
+  brandUrl.searchParams.delete("brands");
+  const spec = addOptionalFilters(brandUrl, brandQuery);
+
+  let cleanBrands: Array<{ value: string; count: number }>;
+  if (spec.impossible) {
+    cleanBrands = [];
+  } else if (!spec.hasUnmappedLegacySub && !spec.model && !spec.search && spec.taxonomyNodeIds.length === 0) {
+    // Fast path: global /filters or single L1 /filters?category=... -> 0 extra D1 queries!
+    cleanBrands = spec.scopeL1Id
+      ? sortedBrandEntriesFromRecord(snapshot.brandCountsByL1[spec.scopeL1Id])
+      : sortedBrandEntriesFromRecord(snapshot.brandCountsAll);
+  } else if (
+    !spec.hasUnmappedLegacySub &&
+    !spec.model &&
+    !spec.search &&
+    spec.taxonomyNodeIds.length === 1 &&
+    getTaxonomyNode(spec.taxonomyNodeIds[0])?.level === 1 &&
+    (!spec.scopeL1Id || spec.scopeL1Id === spec.taxonomyNodeIds[0])
+  ) {
+    // Fast path: ?taxonomy=["clothing"] or ?categories=["Clothing"] -> 0 extra D1 queries!
+    cleanBrands = sortedBrandEntriesFromRecord(snapshot.brandCountsByL1[spec.taxonomyNodeIds[0]]);
+  } else {
+    // Scoped path (L2/L3 multi-select or search): run only the single indexed brand GROUP BY.
+    brandQuery.where.push("brand IS NOT NULL", "brand != ''");
+    const brandRows = await env.DB
+      .prepare(`SELECT brand AS value, COUNT(*) AS count FROM products ${whereSql(brandQuery)} GROUP BY brand`)
+      .bind(...brandQuery.params)
+      .all<{ value: string; count: number }>();
+    cleanBrands = aggregateCanonicalCounts(brandRows.results || [], canonicalBrand);
+  }
 
   const filtersCacheControl =
     Object.keys(taxonomyCounts).length === 0 && categories.length > 0
@@ -1212,19 +2034,662 @@ async function filters(env: Env, url: URL) {
   return jsonCached(
     {
       categories: categories.map((item) => item.value),
-      subcategories: cleanSubcategories.map((item) => item.value),
+      subcategories: [],
       brands: cleanBrands.map((item) => item.value),
-      models: cleanModels.map((item) => item.value),
+      models: [],
       taxonomyCounts,
       counts: {
         categories,
-        subcategories: cleanSubcategories,
+        subcategories: [],
         brands: cleanBrands,
-        models: cleanModels,
+        models: [],
       },
     },
     filtersCacheControl,
   );
+}
+
+async function sha256Hex(bytes: ArrayBuffer): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function isValidWebp(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 16) return false;
+  return (
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  );
+}
+
+function r2KeyFromPublicUrl(urlValue: string, expectedCode: string, expectedVariant: "thumbs" | "display", expectedFolder: string): string | null {
+  try {
+    const parsed = new URL(urlValue);
+    if (parsed.origin !== MEDIA_ORIGIN) return null;
+    const key = parsed.pathname.replace(/^\/+/, "");
+    const match = R2_MEDIA_KEY_RE.exec(key);
+    if (!match) return null;
+    const [, folder, code, variant] = match;
+    if (folder !== expectedFolder || code !== expectedCode || variant !== expectedVariant) return null;
+    return key;
+  } catch {
+    return null;
+  }
+}
+
+async function readInternalProduct(env: Env, codeOrSlug: string) {
+  const key = clean(codeOrSlug, 160);
+  if (!key) return null;
+  const row = await env.DB
+    .prepare(
+      `SELECT ${DETAIL_QUALIFIED}, ${SEO_QUALIFIED} ` +
+      `FROM products p ` +
+      `LEFT JOIN product_seo_content seo ON seo.product_code = p.product_code ` +
+      `WHERE p.product_code = ? OR p.slug = ? LIMIT 1`,
+    )
+    .bind(key, key.toLowerCase())
+    .first<Record<string, unknown> & SeoContentRow>();
+  if (!row) return null;
+  const seoBundle = buildSeoContentBundle(row);
+  const cleanRow: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(row)) {
+    if (!k.startsWith("seo_")) cleanRow[k] = v;
+  }
+  const galleryImages = parseJsonArray(row.gallery_image_urls);
+  const galleryThumbs = parseJsonArray(row.gallery_thumbnail_urls);
+  return {
+    ...cleanRow,
+    id: cleanRow.product_code,
+    productCode: cleanRow.product_code,
+    gallery_thumbnail_urls: galleryThumbs,
+    gallery_image_urls: galleryImages,
+    media_count: galleryImages.length,
+    seo_content: seoBundle,
+  };
+}
+
+async function allocateUniqueProductCode(env: Env, prefix: string): Promise<string> {
+  // Ensure sequence row exists, seeded from existing products with this prefix (indexed range lookup).
+  const existingSeq = await env.DB
+    .prepare("SELECT last_num FROM product_code_sequences WHERE prefix = ? LIMIT 1")
+    .bind(prefix)
+    .first<{ last_num: number }>();
+  if (!existingSeq) {
+    const likePattern = `LM-${prefix}-%`;
+    const maxRow = await env.DB
+      .prepare("SELECT MAX(CAST(substr(product_code, 8) AS INTEGER)) AS max_num FROM products WHERE product_code LIKE ?")
+      .bind(likePattern)
+      .first<{ max_num: number | null }>();
+    const seed = prefix === "TST" ? Math.max(9000, Number(maxRow?.max_num || 0)) : Math.max(0, Number(maxRow?.max_num || 0));
+    await env.DB
+      .prepare("INSERT OR IGNORE INTO product_code_sequences (prefix, last_num) VALUES (?, ?)")
+      .bind(prefix, seed)
+      .run?.();
+  }
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const bumped = await env.DB
+      .prepare(
+        "INSERT INTO product_code_sequences (prefix, last_num) VALUES (?, 1) " +
+        "ON CONFLICT(prefix) DO UPDATE SET last_num = product_code_sequences.last_num + 1 " +
+        "RETURNING last_num",
+      )
+      .bind(prefix)
+      .first<{ last_num: number }>();
+    const num = Number(bumped?.last_num || 1);
+    const code = `LM-${prefix}-${String(num).padStart(4, "0")}`;
+    const conflict = await env.DB
+      .prepare("SELECT 1 FROM products WHERE product_code = ? OR slug = ? LIMIT 1")
+      .bind(code, code.toLowerCase())
+      .first();
+    if (!conflict) return code;
+  }
+  throw new Error("Unable to allocate a unique product code");
+}
+
+async function handleInternalPublish(request: Request, env: Env, ctx: ExecutionCtx, url: URL, pathname: string): Promise<Response> {
+  if (!isPublishAuthorized(request, env)) {
+    return json({ error: "Forbidden" }, 403);
+  }
+
+  // Health / connection probe
+  if (pathname === "/internal/v1/health" && (request.method === "GET" || request.method === "HEAD")) {
+    return json({
+      ok: true,
+      service: "linmuse-catalog-publish",
+      dbReady: Boolean(env.DB),
+      r2Ready: Boolean(env.PRODUCT_IMAGES),
+    });
+  }
+
+  // POST /internal/v1/cache/refresh -> single coalesced batch cache refresh (1 epoch bump per batch)
+  if (pathname === "/internal/v1/cache/refresh" && request.method === "POST") {
+    let body: Record<string, unknown> = {};
+    try {
+      const text = await request.text();
+      if (text.trim()) body = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      return json({ error: "Invalid JSON payload" }, 400);
+    }
+    const cacheEpoch = await bumpCacheEpoch(ctx, env, url.origin);
+    let rebuilt = false;
+    if (body.rebuildStats === true) {
+      await rebuildGlobalStatsSnapshot(env, cacheEpoch);
+      rebuilt = true;
+    }
+    return json({ ok: true, cacheEpoch, rebuilt });
+  }
+
+  // POST /internal/v1/identity -> idempotent canonical LM-{PREFIX}-{NNNN} allocation
+  if (pathname === "/internal/v1/identity" && request.method === "POST") {
+    let body: Record<string, unknown>;
+    try {
+      body = (await request.json()) as Record<string, unknown>;
+    } catch {
+      return json({ error: "Invalid JSON payload" }, 400);
+    }
+    const supplierId = clean(String(body.supplierId || ""), 120);
+    const supplierProductId = clean(String(body.supplierProductId || ""), 180);
+    const taxonomyL1Id = clean(String(body.taxonomyL1Id || ""), 60).toLowerCase();
+    const controlledTest = body.controlledTest === true;
+    if (!supplierId || !supplierProductId) {
+      return json({ error: "Missing supplierId or supplierProductId" }, 400);
+    }
+    const l1Cfg = controlledTest
+      ? { prefix: "TST", folder: "test", legacyCategory: "Accessories" }
+      : L1_PUBLISH_CONFIG[taxonomyL1Id];
+    if (!l1Cfg) {
+      return json({ error: "Invalid taxonomyL1Id for product code allocation" }, 400);
+    }
+    const sourceFingerprint = `${controlledTest ? "test" : "wecatalog"}:${supplierId}:${supplierProductId}`;
+
+    // 1. Check existing publish_identities record first (idempotent retry!)
+    const mapped = await env.DB
+      .prepare("SELECT product_code, slug, r2_folder FROM publish_identities WHERE source_fingerprint = ? LIMIT 1")
+      .bind(sourceFingerprint)
+      .first<{ product_code: string; slug: string; r2_folder: string }>();
+    if (mapped) {
+      const existing = await readInternalProduct(env, mapped.product_code);
+      return json({
+        id: mapped.product_code,
+        productCode: mapped.product_code,
+        slug: mapped.slug,
+        r2Folder: mapped.r2_folder,
+        sourceFingerprint,
+        existing,
+      });
+    }
+
+    // 2. Check existing products table by source_fingerprint
+    const existingByFp = await env.DB
+      .prepare("SELECT product_code, slug FROM products WHERE source_fingerprint = ? LIMIT 1")
+      .bind(sourceFingerprint)
+      .first<{ product_code: string; slug: string }>();
+    if (existingByFp) {
+      const existing = await readInternalProduct(env, existingByFp.product_code);
+      return json({
+        id: existingByFp.product_code,
+        productCode: existingByFp.product_code,
+        slug: existingByFp.slug,
+        r2Folder: l1Cfg.folder,
+        sourceFingerprint,
+        existing,
+      });
+    }
+
+    // 3. Allocate a new unique LM-{PREFIX}-{NNNN} atomically
+    const productCode = await allocateUniqueProductCode(env, l1Cfg.prefix);
+    const slug = productCode.toLowerCase();
+    const nowIso = new Date().toISOString();
+    await env.DB
+      .prepare(
+        "INSERT OR IGNORE INTO publish_identities (source_fingerprint, product_code, slug, r2_folder, created_at) VALUES (?, ?, ?, ?, ?)",
+      )
+      .bind(sourceFingerprint, productCode, slug, l1Cfg.folder, nowIso)
+      .run?.();
+
+    // Re-read in case of concurrent identity race for the same source_fingerprint
+    const finalMap = await env.DB
+      .prepare("SELECT product_code, slug, r2_folder FROM publish_identities WHERE source_fingerprint = ? LIMIT 1")
+      .bind(sourceFingerprint)
+      .first<{ product_code: string; slug: string; r2_folder: string }>();
+    const finalCode = finalMap?.product_code || productCode;
+    const finalSlug = finalMap?.slug || slug;
+    const finalFolder = finalMap?.r2_folder || l1Cfg.folder;
+    const existing = await readInternalProduct(env, finalCode);
+    return json({
+      id: finalCode,
+      productCode: finalCode,
+      slug: finalSlug,
+      r2Folder: finalFolder,
+      sourceFingerprint,
+      existing,
+    });
+  }
+
+  // Media routes: HEAD / PUT / POST /internal/v1/products/:code/media
+  const mediaMatch = /^\/internal\/v1\/products\/([^/]+)\/media$/.exec(pathname);
+  if (mediaMatch) {
+    if (!env.PRODUCT_IMAGES) {
+      return json({ error: "R2 PRODUCT_IMAGES binding is not configured" }, 503);
+    }
+    const code = clean(decodeURIComponent(mediaMatch[1]), 64).toUpperCase();
+    if (!PUBLISH_CODE_RE.test(code)) {
+      return json({ error: "Invalid product code" }, 400);
+    }
+
+    if (request.method === "HEAD") {
+      const key = clean(url.searchParams.get("key"), 300);
+      const expectedSha = clean(url.searchParams.get("sha256"), 64).toLowerCase();
+      const keyMatch = R2_MEDIA_KEY_RE.exec(key);
+      if (!keyMatch || keyMatch[2] !== code) {
+        return new Response(null, { status: 400, headers: { "cache-control": "no-store" } });
+      }
+      const head = await env.PRODUCT_IMAGES.head(key);
+      if (!head) {
+        return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+      }
+      const storedSha = String(head.customMetadata?.sha256 || "").toLowerCase();
+      if (expectedSha && storedSha !== expectedSha) {
+        return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+      }
+      return new Response(null, {
+        status: 200,
+        headers: {
+          "cache-control": "no-store",
+          "content-type": head.httpMetadata?.contentType || "image/webp",
+          "content-length": String(head.size),
+          "x-linmuse-sha256": storedSha,
+        },
+      });
+    }
+
+    if (request.method === "PUT" || request.method === "POST") {
+      const variantParam = clean(url.searchParams.get("variant"), 16).toLowerCase();
+      const indexParam = clean(url.searchParams.get("index"), 4);
+      const folderParam = clean(url.searchParams.get("folder"), 32).toLowerCase();
+      const expectedSha = clean(url.searchParams.get("sha256"), 64).toLowerCase();
+      const variantDir = variantParam === "thumb" || variantParam === "thumbs"
+        ? "thumbs"
+        : variantParam === "display"
+          ? "display"
+          : "";
+      if (!variantDir || !/^0[1-9]$/.test(indexParam)) {
+        return json({ error: "Invalid media variant or index (expected thumb|display and 01..09)" }, 400);
+      }
+      const isTestCode = code.startsWith("LM-TST-");
+      if (isTestCode && folderParam !== "test") {
+        return json({ error: "Test product codes may only write to folder=test" }, 400);
+      }
+      if (!isTestCode && folderParam === "test") {
+        return json({ error: "Production product codes may not write to folder=test" }, 400);
+      }
+      const key = `products/${folderParam}/${code}/${variantDir}/${indexParam}.webp`;
+      if (!R2_MEDIA_KEY_RE.test(key)) {
+        return json({ error: "Invalid R2 media key" }, 400);
+      }
+      const contentType = String(request.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+      if (contentType !== "image/webp") {
+        return json({ error: "Only image/webp uploads are accepted" }, 415);
+      }
+      const buf = await request.arrayBuffer();
+      if (buf.byteLength < 16 || buf.byteLength > 8 * 1024 * 1024) {
+        return json({ error: "Image size out of range (16B - 8MB)" }, 400);
+      }
+      const bytes = new Uint8Array(buf);
+      if (!isValidWebp(bytes)) {
+        return json({ error: "Invalid WebP image payload" }, 400);
+      }
+      const actualSha = await sha256Hex(buf);
+      if (expectedSha && actualSha !== expectedSha) {
+        return json({ error: "SHA-256 checksum mismatch" }, 400);
+      }
+      await env.PRODUCT_IMAGES.put(key, bytes, {
+        httpMetadata: {
+          contentType: "image/webp",
+          cacheControl: "public, max-age=31536000, immutable",
+        },
+        customMetadata: {
+          sha256: actualSha,
+          product_code: code,
+          variant: variantDir,
+        },
+      });
+      return json({
+        ok: true,
+        key,
+        url: `${MEDIA_ORIGIN}/${key}`,
+        size: bytes.byteLength,
+        sha256: actualSha,
+      });
+    }
+
+    return json({ error: "Method not allowed" }, 405);
+  }
+
+  // Product routes: GET / PUT / DELETE /internal/v1/products/:code
+  const prodMatch = /^\/internal\/v1\/products\/([^/]+)$/.exec(pathname);
+  if (prodMatch) {
+    const code = clean(decodeURIComponent(prodMatch[1]), 64).toUpperCase();
+
+    if (request.method === "GET") {
+      if (!PUBLISH_CODE_RE.test(code)) {
+        return json({ error: "Product not found" }, 404);
+      }
+      const product = await readInternalProduct(env, code);
+      if (!product) return json({ error: "Product not found" }, 404);
+      return json({ product });
+    }
+
+    if (request.method === "DELETE") {
+      if (!PUBLISH_CODE_RE.test(code)) {
+        return json({ error: "Invalid product code" }, 400);
+      }
+      const existing = await env.DB
+        .prepare("SELECT product_code, slug, status, is_active FROM products WHERE product_code = ? LIMIT 1")
+        .bind(code)
+        .first<{ product_code: string; slug: string | null; status: string | null; is_active: number | null }>();
+      if (existing && (existing.status === "published" || Number(existing.is_active) === 1)) {
+        return json({ error: "Cannot delete a published or active product via internal endpoint" }, 403);
+      }
+      if (!existing && !code.startsWith("LM-TST-")) {
+        return json({ error: "Draft product not found" }, 404);
+      }
+      const stmts = [
+        env.DB.prepare("DELETE FROM product_seo_content WHERE product_code = ?").bind(code),
+        env.DB.prepare("DELETE FROM products WHERE product_code = ? AND COALESCE(status, '') <> 'published' AND COALESCE(is_active, 0) = 0").bind(code),
+        env.DB.prepare("DELETE FROM publish_identities WHERE product_code = ?").bind(code),
+      ];
+      if (env.DB.batch) await env.DB.batch(stmts);
+      else for (const s of stmts) await s.run?.();
+
+      evictProductCache(ctx, url.origin, { product_code: code, slug: existing?.slug || code.toLowerCase() });
+
+      let deletedR2Keys = 0;
+      if (env.PRODUCT_IMAGES && code.startsWith("LM-TST-")) {
+        const listed = await env.PRODUCT_IMAGES.list({ prefix: `products/test/${code}/`, limit: 100 });
+        const keys = (listed.objects || []).map((o) => o.key);
+        if (keys.length > 0) {
+          await env.PRODUCT_IMAGES.delete(keys);
+          deletedR2Keys = keys.length;
+        }
+      }
+      return json({ ok: true, deletedCode: code, deletedR2Keys });
+    }
+
+    if (request.method === "PUT") {
+      if (!PUBLISH_CODE_RE.test(code)) {
+        return json({ error: "Invalid product code format" }, 400);
+      }
+      if (!env.PRODUCT_IMAGES) {
+        return json({ error: "R2 PRODUCT_IMAGES binding is not configured" }, 503);
+      }
+      let body: Record<string, unknown>;
+      try {
+        body = (await request.json()) as Record<string, unknown>;
+      } catch {
+        return json({ error: "Invalid JSON payload" }, 400);
+      }
+
+      // Strict LINMUSE price-isolation guard: public catalog NEVER stores or exposes prices.
+      if (
+        "prices" in body ||
+        "price" in body ||
+        "variants" in body ||
+        "cost" in body ||
+        "costCnyMinor" in body ||
+        body.publicPricesExposed === true
+      ) {
+        return json({ error: "Price fields are forbidden on LINMUSE catalog publish payloads" }, 400);
+      }
+
+      const payloadCode = clean(String(body.productCode || code), 64).toUpperCase();
+      if (payloadCode !== code) {
+        return json({ error: "productCode mismatch with URL" }, 400);
+      }
+      const slug = clean(String(body.slug || code.toLowerCase()), 120).toLowerCase();
+      const title = clean(String(body.title || ""), 300);
+      const description = String(body.description || "").trim().slice(0, 16000);
+      const brand = clean(String(body.brand || ""), 120);
+      const taxonomyId = clean(String(body.taxonomy_id || ""), 120);
+      const sourceAlbumUrl = clean(String(body.source_album_url || ""), 2000);
+      const sourceFingerprint = clean(String(body.source_fingerprint || ""), 300);
+      const importBatchId = clean(String(body.import_batch_id || "collector-v1.1"), 120);
+      const requestedStatus = clean(String(body.status || "published"), 32).toLowerCase();
+      const requestedActive = body.is_active === 0 || body.is_active === false || requestedStatus !== "published" ? 0 : 1;
+
+      if (!title || !description || !brand) {
+        return json({ error: "Missing required fields: title, description, or brand" }, 400);
+      }
+      if (!["published", "draft"].includes(requestedStatus)) {
+        return json({ error: "status must be 'published' or 'draft'" }, 400);
+      }
+
+      const isTestCode = code.startsWith("LM-TST-");
+      if (isTestCode && (requestedStatus === "published" || requestedActive === 1)) {
+        return json({ error: "Controlled test codes (LM-TST-*) may only be written as non-public draft records" }, 400);
+      }
+      if (!isTestCode && !REAL_PUBLISH_CODE_RE.test(code)) {
+        return json({ error: "Invalid production product code" }, 400);
+      }
+
+      const leaf = getTaxonomyNode(taxonomyId);
+      if (!leaf || !leaf.isLeaf) {
+        return json({ error: `Invalid Taxonomy V1.0 leaf id: ${taxonomyId}` }, 400);
+      }
+      const l1Cfg = L1_PUBLISH_CONFIG[leaf.l1Id];
+      if (!l1Cfg) {
+        return json({ error: `Unsupported taxonomy L1 id: ${leaf.l1Id}` }, 400);
+      }
+      const expectedFolder = isTestCode ? "test" : l1Cfg.folder;
+
+      const galleryThumbs = Array.isArray(body.gallery_thumbnail_urls)
+        ? body.gallery_thumbnail_urls.filter((x): x is string => typeof x === "string" && x.length > 0)
+        : [];
+      const galleryImages = Array.isArray(body.gallery_image_urls)
+        ? body.gallery_image_urls.filter((x): x is string => typeof x === "string" && x.length > 0)
+        : [];
+      if (galleryThumbs.length < 4 || galleryThumbs.length > 9 || galleryImages.length !== galleryThumbs.length) {
+        return json({ error: "Products must have 4-9 matching thumbnail and display image URLs" }, 400);
+      }
+
+      const thumbKeys: string[] = [];
+      const displayKeys: string[] = [];
+      for (let i = 0; i < galleryThumbs.length; i += 1) {
+        const tk = r2KeyFromPublicUrl(galleryThumbs[i], code, "thumbs", expectedFolder);
+        const dk = r2KeyFromPublicUrl(galleryImages[i], code, "display", expectedFolder);
+        if (!tk || !dk) {
+          return json({ error: `Invalid R2 image URL at index ${i + 1}` }, 400);
+        }
+        thumbKeys.push(tk);
+        displayKeys.push(dk);
+      }
+
+      // Enforce R2 readiness gate: ALL 4-9 thumbs + display WebPs must exist in R2 before D1 write!
+      const headChecks = await Promise.all(
+        [...thumbKeys, ...displayKeys].map(async (key) => ({ key, obj: await env.PRODUCT_IMAGES!.head(key) })),
+      );
+      const missingKey = headChecks.find((c) => !c.obj);
+      if (missingKey) {
+        return json({ error: `图片尚未全部就绪，缺少 R2 对象：${missingKey.key}` }, 422);
+      }
+
+      // Check source_fingerprint uniqueness against any OTHER product_code.
+      if (sourceFingerprint) {
+        const fpOwner = await env.DB
+          .prepare("SELECT product_code FROM products WHERE source_fingerprint = ? AND product_code <> ? LIMIT 1")
+          .bind(sourceFingerprint, code)
+          .first<{ product_code: string }>();
+        if (fpOwner) {
+          return json({ error: `Duplicate source_fingerprint already owned by ${fpOwner.product_code}` }, 409);
+        }
+      }
+
+      // Check slug uniqueness against any OTHER product_code.
+      const slugOwner = await env.DB
+        .prepare("SELECT product_code FROM products WHERE slug = ? AND product_code <> ? LIMIT 1")
+        .bind(slug, code)
+        .first<{ product_code: string }>();
+      if (slugOwner) {
+        return json({ error: `Slug conflict with ${slugOwner.product_code}` }, 409);
+      }
+
+      // Read prior row (1 PK lookup) for O(1) incremental stats delta and stale-product cache eviction.
+      const previousRow = await env.DB
+        .prepare("SELECT slug, status, is_active, taxonomy_l1_id, taxonomy_l2_id, taxonomy_l3_id, brand FROM products WHERE product_code = ? LIMIT 1")
+        .bind(code)
+        .first<StatsProductTuple & { slug?: string | null }>();
+
+      const nowIso = new Date().toISOString();
+      const seoIn = (body.seo_content && typeof body.seo_content === "object" ? body.seo_content : {}) as Record<string, unknown>;
+      const displayTitle = clean(String(seoIn.display_title || title), 300) || title;
+      const productOverview = String(seoIn.product_overview || description).trim().slice(0, 16000) || description;
+      const seoTitle = clean(String(seoIn.seo_title || displayTitle), 300) || displayTitle;
+      const seoDescription = clean(String(seoIn.seo_description || productOverview.replace(/\s+/g, " ")), 320);
+      const imageAlt = clean(String(seoIn.image_alt || displayTitle), 300) || displayTitle;
+
+      const upsertProduct = env.DB
+        .prepare(
+          `INSERT INTO products (
+            product_code, slug, title, description,
+            category, subcategory, taxonomy_id, taxonomy_l1_id, taxonomy_l2_id, taxonomy_l3_id,
+            brand, model, gender, color,
+            main_thumbnail_url, main_image_url, gallery_thumbnail_urls, gallery_image_urls,
+            source_album_url, source_fingerprint, import_batch_id,
+            imported_at, created_at, status, is_active
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(product_code) DO UPDATE SET
+            slug = excluded.slug,
+            title = excluded.title,
+            description = excluded.description,
+            category = excluded.category,
+            subcategory = excluded.subcategory,
+            taxonomy_id = excluded.taxonomy_id,
+            taxonomy_l1_id = excluded.taxonomy_l1_id,
+            taxonomy_l2_id = excluded.taxonomy_l2_id,
+            taxonomy_l3_id = excluded.taxonomy_l3_id,
+            brand = excluded.brand,
+            main_thumbnail_url = excluded.main_thumbnail_url,
+            main_image_url = excluded.main_image_url,
+            gallery_thumbnail_urls = excluded.gallery_thumbnail_urls,
+            gallery_image_urls = excluded.gallery_image_urls,
+            source_album_url = excluded.source_album_url,
+            source_fingerprint = excluded.source_fingerprint,
+            import_batch_id = excluded.import_batch_id,
+            imported_at = COALESCE(NULLIF(products.imported_at, ''), excluded.imported_at),
+            status = excluded.status,
+            is_active = excluded.is_active`,
+        )
+        .bind(
+          code,
+          slug,
+          title,
+          description,
+          l1Cfg.legacyCategory,
+          leaf.name,
+          leaf.id,
+          leaf.l1Id,
+          leaf.l2Id,
+          leaf.l3Id || null,
+          brand,
+          null,
+          null,
+          null,
+          galleryThumbs[0],
+          galleryImages[0],
+          JSON.stringify(galleryThumbs),
+          JSON.stringify(galleryImages),
+          sourceAlbumUrl || null,
+          sourceFingerprint || null,
+          importBatchId,
+          nowIso,
+          nowIso,
+          requestedStatus,
+          requestedActive,
+        );
+
+      const upsertSeo = env.DB
+        .prepare(
+          `INSERT INTO product_seo_content (
+            product_code, original_title, original_description,
+            display_title, short_subtitle, product_overview,
+            material_details_json, size_note, care_note, order_information,
+            how_to_ask, service_note, seo_title, seo_description, image_alt,
+            content_status, model_provider, model_name, content_version,
+            warnings_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, '', ?, '[]', '', '', '[]', '', '', ?, ?, ?, ?, 'collector', 'deepseek-flash', 'collector-v1.1', '[]', ?, ?)
+          ON CONFLICT(product_code) DO UPDATE SET
+            display_title = excluded.display_title,
+            product_overview = excluded.product_overview,
+            seo_title = excluded.seo_title,
+            seo_description = excluded.seo_description,
+            image_alt = excluded.image_alt,
+            content_status = excluded.content_status,
+            content_version = excluded.content_version,
+            updated_at = excluded.updated_at`,
+        )
+        .bind(
+          code,
+          title,
+          description,
+          displayTitle,
+          productOverview,
+          seoTitle,
+          seoDescription,
+          imageAlt,
+          requestedStatus === "published" ? "approved" : "draft",
+          nowIso,
+          nowIso,
+        );
+
+      if (env.DB.batch) {
+        await env.DB.batch([upsertProduct, upsertSeo]);
+      } else {
+        await upsertProduct.run?.();
+        await upsertSeo.run?.();
+      }
+
+      // Always immediately evict the modified product's own cache keys (old & new slug)
+      // so unpublished/drafted items can NEVER be served from stale cache.
+      evictProductCache(ctx, url.origin, { slug, product_code: code });
+      if (previousRow?.slug && previousRow.slug !== slug) {
+        evictProductCache(ctx, url.origin, { slug: previousRow.slug });
+      }
+
+      const wasPublic = Boolean(previousRow && previousRow.status === "published" && Number(previousRow.is_active) === 1);
+      const isNowPublic = requestedStatus === "published" && requestedActive === 1;
+      const deferCacheRefresh = body.deferCacheRefresh === true;
+
+      let cacheEpoch: string | null = null;
+      if (wasPublic || isNowPublic) {
+        const currentEpoch = await getCacheVersion(env);
+        await applyIncrementalStatsDelta(
+          env,
+          previousRow,
+          {
+            status: requestedStatus,
+            is_active: requestedActive,
+            taxonomy_l1_id: leaf.l1Id,
+            taxonomy_l2_id: leaf.l2Id,
+            taxonomy_l3_id: leaf.l3Id || null,
+            brand,
+          },
+          currentEpoch,
+        );
+        if (!deferCacheRefresh) {
+          cacheEpoch = await bumpCacheEpoch(ctx, env, url.origin, { slug, product_code: code });
+        } else {
+          cacheEpoch = currentEpoch;
+        }
+      }
+
+      const saved = await readInternalProduct(env, code);
+      return json({ ok: true, product: saved, cacheEpoch, cacheRefreshDeferred: deferCacheRefresh });
+    }
+
+    return json({ error: "Method not allowed" }, 405);
+  }
+
+  return json({ error: "Not found" }, 404);
 }
 
 const catalogApiWorker = {
@@ -1234,6 +2699,13 @@ const catalogApiWorker = {
     if (request.method === "OPTIONS") return json({ ok: true });
     if (pathname === "/health" && (request.method === "GET" || request.method === "HEAD")) {
       return json({ ok: true });
+    }
+    if (pathname.startsWith("/internal/v1/")) {
+      try {
+        return await handleInternalPublish(request, env, ctx, url, pathname);
+      } catch (error) {
+        return json({ error: error instanceof Error ? error.message : "Internal publish error" }, 500);
+      }
     }
     if (!isAuthorizedRequest(request, env)) {
       return json({ error: "Unauthorized" }, 403);
@@ -1253,14 +2725,28 @@ const catalogApiWorker = {
     }
 
     try {
+      // Product detail and related endpoints use static schema version (decoupled from catalog_epoch)
+      // so publishing new items never invalidates 8,127 unchanged product/related caches or reads catalog_meta.
       if (pathname === "/related") {
-        const code = clean(url.searchParams.get("code"), 160);
+        const code = clean(url.searchParams.get("code"), 160).toUpperCase();
         if (!code) return json({ products: [] });
-        return serveCached(ctx, {
+        return await serveCached(ctx, {
           endpoint: "related",
-          key: normalizedCacheKey(request, "related"),
+          key: normalizedCacheKey(request, "related", CACHE_SCHEMA_VERSION),
           okCacheControl: CACHE_RELATED,
           produce: () => relatedProducts(env, code),
+        });
+      }
+
+      if (pathname.startsWith("/product/")) {
+        const id = pathname.slice("/product/".length);
+        const decoded = clean(decodeURIComponent(id), 160);
+        return await serveCached(ctx, {
+          endpoint: "product",
+          key: normalizedCacheKey(request, "product", CACHE_SCHEMA_VERSION, `/product/${encodeURIComponent(decoded)}`),
+          okCacheControl: CACHE_PRODUCT,
+          notFoundCacheControl: CACHE_PRODUCT_404,
+          produce: () => getProduct(env, id),
         });
       }
 
@@ -1273,62 +2759,56 @@ const catalogApiWorker = {
         return json({ products: await selectionProducts(env.DB, codes) });
       }
 
+      const cacheVersion = await getCacheVersion(env);
+
       if (pathname === "/catalog") {
         const page = positiveInt(url.searchParams.get("page"), 1, 100000);
         const pageSize = positiveInt(url.searchParams.get("pageSize"), 24, 50);
-        return serveCached(ctx, {
+        return await serveCached(ctx, {
           endpoint: "catalog",
-          key: normalizedCacheKey(request, "catalog"),
+          key: normalizedCacheKey(request, "catalog", cacheVersion),
           okCacheControl: CACHE_CATALOG,
           extraHeaders: { "x-linmuse-page": String(page), "x-linmuse-limit": String(pageSize) },
-          produce: () => listProducts(ctx, env, url),
+          produce: () => listProducts(ctx, env, url, cacheVersion),
         });
       }
 
       if (pathname === "/latest") {
         const page = positiveInt(url.searchParams.get("page"), 1, 100000);
         const pageSize = positiveInt(url.searchParams.get("pageSize"), 24, 50);
-        return serveCached(ctx, {
+        return await serveCached(ctx, {
           endpoint: "latest",
-          key: normalizedCacheKey(request, "latest"),
+          key: normalizedCacheKey(request, "latest", cacheVersion),
           okCacheControl: CACHE_LATEST,
           extraHeaders: { "x-linmuse-page": String(page), "x-linmuse-limit": String(pageSize) },
-          produce: () => listProducts(ctx, env, url, { latest: true }),
+          produce: () => listProducts(ctx, env, url, cacheVersion, { latest: true }),
         });
       }
 
       if (pathname === "/filters") {
-        return serveCached(ctx, {
+        return await serveCached(ctx, {
           endpoint: "filters",
-          key: normalizedCacheKey(request, "filters"),
+          key: normalizedCacheKey(request, "filters", cacheVersion),
           okCacheControl: CACHE_FILTERS,
-          produce: () => filters(env, url),
+          produce: () => filters(env, url, cacheVersion),
         });
       }
 
       if (pathname === "/sitemap-products") {
-        return serveCached(ctx, {
+        return await serveCached(ctx, {
           endpoint: "sitemap-products",
-          key: normalizedCacheKey(request, "sitemap-products"),
+          key: normalizedCacheKey(request, "sitemap-products", cacheVersion),
           okCacheControl: CACHE_SITEMAP_PRODUCTS,
-          produce: () => sitemapProducts(env, url),
-        });
-      }
-
-      if (pathname.startsWith("/product/")) {
-        const id = pathname.slice("/product/".length);
-        const decoded = clean(decodeURIComponent(id), 160);
-        return serveCached(ctx, {
-          endpoint: "product",
-          key: normalizedCacheKey(request, "product", `/product/${encodeURIComponent(decoded)}`),
-          okCacheControl: CACHE_PRODUCT,
-          notFoundCacheControl: CACHE_PRODUCT_404,
-          produce: () => getProduct(env, id),
+          produce: () => sitemapProducts(env, url, cacheVersion),
         });
       }
 
       return json({ error: "Not found" }, 404);
     } catch (error) {
+      if (isD1OutageError(error)) {
+        tripD1Circuit();
+        return serviceUnavailableResponse(pathname);
+      }
       return json({ error: error instanceof Error ? error.message : "Internal error" }, 500);
     }
   },

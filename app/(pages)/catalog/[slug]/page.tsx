@@ -11,11 +11,11 @@ import home from "@/components/home/Home.module.css";
 import { cleanProductDescription } from "@/lib/cleanProductDescription";
 import { getCatalogProductBySlug } from "@/lib/products";
 import { formatProductTaxonomy } from "@/lib/taxonomyV1";
-import { getRelatedProductsFromD1 } from "@/lib/productsD1Api";
+import { CatalogApiError, getRelatedProductsFromD1 } from "@/lib/productsD1Api";
 import type { CatalogProduct } from "@/lib/products";
 import { brandedTitle, buildCanonical, jsonLdStringify, safeAbsoluteUrl, SITE_NAME } from "@/lib/seo";
 
-export const revalidate = 300;
+export const revalidate = 1800;
 export const dynamicParams = true;
 
 const productDescriptionFallback = "View product details, images and order information from LINMUSE.";
@@ -58,6 +58,10 @@ const getCachedProductBySlug = cache(async (slug: string) => {
   try {
     return await getCatalogProductBySlug(slug);
   } catch (error) {
+    if (error instanceof CatalogApiError) {
+      if (error.status === 404) return null;
+      throw error;
+    }
     const message = error instanceof Error ? error.message : "";
     if (message.includes("D1 product API failed: 404") || message.includes("Product not found")) {
       return null;
@@ -121,7 +125,7 @@ export default async function ProductDetailPage({
     notFound();
   }
 
-  const related = await getRelatedProductsFromD1(product.product_code);
+  const related = await getRelatedProductsFromD1(product.product_code).catch(() => []);
   const seo = product.seo_content;
   const displayTitle = seo?.display_title || product.title_en;
   const intro = isMeaningful(product.description_en) ? product.description_en : null;

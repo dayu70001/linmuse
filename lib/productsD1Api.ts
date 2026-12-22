@@ -109,17 +109,56 @@ function parsePage(value: CatalogFilters["page"]) {
 }
 
 const NEW_ARRIVALS_TOTAL_LIMIT = 199;
-const REVALIDATE_CATALOG_SECONDS = 60;
-const REVALIDATE_LATEST_SECONDS = 60;
-const REVALIDATE_PRODUCT_SECONDS = 300;
-const REVALIDATE_FILTERS_SECONDS = 300;
+const REVALIDATE_CATALOG_SECONDS = 120;
+const REVALIDATE_LATEST_SECONDS = 120;
+const REVALIDATE_PRODUCT_SECONDS = 1800;
+const REVALIDATE_RELATED_SECONDS = 3600;
+const REVALIDATE_FILTERS_SECONDS = 600;
+
+export class CatalogApiError extends Error {
+  status: number;
+  retryable: boolean;
+
+  constructor(message: string, status: number, retryable: boolean) {
+    super(message);
+    this.name = "CatalogApiError";
+    this.status = status;
+    this.retryable = retryable;
+  }
+}
+
+const FALLBACK_CACHE_MAX = 500;
+const FALLBACK_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const fallbackCache = new Map<string, { value: unknown; expiresAt: number }>();
+
+function getFallbackCache<T>(key: string): T | undefined {
+  const entry = fallbackCache.get(key);
+  if (!entry) return undefined;
+  if (entry.expiresAt <= Date.now()) {
+    fallbackCache.delete(key);
+    return undefined;
+  }
+  fallbackCache.delete(key);
+  fallbackCache.set(key, entry);
+  return entry.value as T;
+}
+
+function setFallbackCache(key: string, value: unknown): void {
+  if (fallbackCache.has(key)) fallbackCache.delete(key);
+  fallbackCache.set(key, { value, expiresAt: Date.now() + FALLBACK_CACHE_TTL_MS });
+  while (fallbackCache.size > FALLBACK_CACHE_MAX) {
+    const oldest = fallbackCache.keys().next().value;
+    if (oldest === undefined) break;
+    fallbackCache.delete(oldest);
+  }
+}
 
 function newestTime(product: CatalogProduct) {
   return Date.parse(product.imported_at || product.created_at || "") || 0;
 }
 
 function productCodeNumber(product: CatalogProduct) {
-  const match = String(product.product_code || "").match(/^LM-(APP|BAG|SHO|ACC|WAT)-(\d+)$/);
+  const match = String(product.product_code || "").match(/^LM-(APP|BAG|SHO|ACC|WAT|FRA)-(\d+)$/);
   return match ? Number(match[2]) : 0;
 }
 
@@ -177,24 +216,60 @@ function normalizeArray(value: unknown): string[] {
   return [];
 }
 
-async function fetchJson<T>(path: string, options: { revalidate?: number } = {}): Promise<T> {
+async function fetchJson<T>(path: string, options: { revalidate?: number; allowStaleFallback?: boolean } = {}): Promise<T> {
   const serviceToken = process.env.PRODUCT_API_TOKEN;
   if (!serviceToken?.trim()) {
-    throw new Error("Missing required server environment variable: PRODUCT_API_TOKEN");
+    throw new CatalogApiError("Missing required server environment variable: PRODUCT_API_TOKEN", 500, false);
   }
 
-  const response = await fetch(`${apiBase()}${path}`, {
-    headers: {
-      "x-linmuse-service-token": serviceToken,
-    },
-    ...(options.revalidate ? { next: { revalidate: options.revalidate } } : { cache: "no-store" as const }),
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!response.ok) {
-    const text = await response.text().catch(() => "");
-    throw new Error(`D1 product API failed: ${response.status}${text ? ` ${text.slice(0, 240)}` : ""}`);
+  const allowStale = options.allowStaleFallback !== false;
+
+  try {
+    const response = await fetch(`${apiBase()}${path}`, {
+      headers: {
+        "x-linmuse-service-token": serviceToken,
+      },
+      ...(options.revalidate ? { next: { revalidate: options.revalidate } } : { cache: "no-store" as const }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      const status = response.status;
+      // Never serve stale data for a genuine 404 Not Found or 400 Bad Request (prevents leaking deleted/draft items).
+      if (status === 404 || status === 400 || status === 401 || status === 403) {
+        if (status === 404) fallbackCache.delete(path);
+        throw new CatalogApiError(
+          `D1 product API failed: ${status}${text ? ` ${text.slice(0, 240)}` : ""}`,
+          status,
+          false,
+        );
+      }
+      // Transient upstream error (500/502/503/504/429): serve cached valid public response if available.
+      if (allowStale) {
+        const stale = getFallbackCache<T>(path);
+        if (stale !== undefined) return stale;
+      }
+      throw new CatalogApiError(
+        `D1 product API failed: ${status}${text ? ` ${text.slice(0, 240)}` : ""}`,
+        status,
+        true,
+      );
+    }
+    const data = (await response.json()) as T;
+    if (allowStale) setFallbackCache(path, data);
+    return data;
+  } catch (error) {
+    if (error instanceof CatalogApiError) throw error;
+    if (allowStale) {
+      const stale = getFallbackCache<T>(path);
+      if (stale !== undefined) return stale;
+    }
+    throw new CatalogApiError(
+      error instanceof Error ? `D1 product API network error: ${error.message}` : "D1 product API unavailable",
+      503,
+      true,
+    );
   }
-  return response.json() as Promise<T>;
 }
 
 function emptyD1CatalogResult(
@@ -410,24 +485,19 @@ function resolveIncomingTaxonomyFilterIds(filters: CatalogFilters, scopeCategory
 
 export async function getD1FilterOptions(category = ALL_CATEGORY): Promise<CatalogFilterOptions> {
   const requestedCategory = cleanTaxonomyValue(category || "") || ALL_CATEGORY;
-  const categoryQuery = requestedCategory !== ALL_CATEGORY ? queryString({ category: requestedCategory }) : "";
-  const [allFilters, categoryFilters] = await Promise.all([
-    fetchJson<D1FiltersResponse>("/filters", { revalidate: REVALIDATE_FILTERS_SECONDS }).catch((): D1FiltersResponse => ({})),
-    requestedCategory === ALL_CATEGORY
-      ? Promise.resolve<D1FiltersResponse>({})
-      : fetchJson<D1FiltersResponse>(`/filters${categoryQuery}`, { revalidate: REVALIDATE_FILTERS_SECONDS }).catch((): D1FiltersResponse => ({})),
-  ]);
-  const categories = [ALL_CATEGORY, ...sortCategories((allFilters.categories || []).filter(Boolean))];
-  const activeCategory = categories.includes(requestedCategory) ? requestedCategory : ALL_CATEGORY;
-  const scoped = activeCategory === ALL_CATEGORY
-    ? { subcategories: [], brands: allFilters.brands || [], models: allFilters.models || [] }
-    : categoryFilters;
+  const scopeL1Id = requestedCategory !== ALL_CATEGORY ? resolveLegacyCategoryToL1Id(requestedCategory) : null;
+  const categoryQuery = scopeL1Id ? queryString({ category: scopeL1Id }) : "";
+  // Single /filters request already includes global categories + taxonomyCounts + scoped brands.
+  const filterResp = await fetchJson<D1FiltersResponse>(`/filters${categoryQuery}`, {
+    revalidate: REVALIDATE_FILTERS_SECONDS,
+  }).catch((): D1FiltersResponse => ({}));
+  const categories = [ALL_CATEGORY, ...sortCategories((filterResp.categories || []).filter(Boolean))];
 
   return {
     categories,
-    subcategories: scoped.subcategories || [],
-    brands: sortBrands(scoped.brands || []),
-    models: sortModels(scoped.models || []),
+    subcategories: filterResp.subcategories || [],
+    brands: sortBrands(filterResp.brands || []),
+    models: sortModels(filterResp.models || []),
   };
 }
 
@@ -519,7 +589,7 @@ export async function getCatalogProductsFromD1(filters: CatalogFilters = {}): Pr
   const globalTaxonomyCounts = filterResp.taxonomyCounts || {};
   const taxonomyTree = buildNonEmptyTaxonomyTree(globalTaxonomyCounts, scopeL1Id);
 
-  if (scopeL1Id === "fragrances") {
+  if (scopeL1Id === "fragrances" && !(globalTaxonomyCounts["fragrances"] > 0)) {
     return {
       ...emptyD1CatalogResult(
         1,
@@ -629,61 +699,39 @@ export async function getCatalogCollectionProductsFromD1({
 }): Promise<CatalogCollectionResult> {
   const requestedPage = parsePage(page);
   const safePageSize = Math.max(1, Math.min(50, pageSize));
-  const filterOptions = await getD1FilterOptions(category);
-  const validSubcategories = [...new Set(subcategories.map(clean).filter((value) =>
-    filterOptions.subcategories.includes(value),
-  ))];
+  const scopeL1Id = resolveLegacyCategoryToL1Id(category);
+  const taxonomyIds = [...new Set(
+    subcategories
+      .map(clean)
+      .filter(Boolean)
+      .flatMap((sub) => resolveLegacySubcategoryToTaxonomyIds(category, sub)),
+  )].sort();
 
-  if (!filterOptions.categories.includes(category) || validSubcategories.length === 0) {
+  if (!scopeL1Id || taxonomyIds.length === 0) {
     return { products: [], total: 0, page: 1, pageSize: safePageSize, totalPages: 1 };
   }
 
   try {
-    const firstPages = await Promise.all(validSubcategories.map(async (subcategory) => {
-      const response = await fetchJson<D1CatalogResponse>(`/catalog${queryString({
-        category,
-        subcategory,
-        page: 1,
-        pageSize: 50,
-      })}`, { revalidate: REVALIDATE_CATALOG_SECONDS });
-      return { subcategory, response };
-    }));
+    // Single indexed /catalog call via canonical Taxonomy V1.0 IDs (0 /filters calls, 0 multi-page fan-out).
+    const response = await fetchJson<D1CatalogResponse>(`/catalog${queryString({
+      category: scopeL1Id,
+      taxonomy: JSON.stringify(taxonomyIds),
+      page: requestedPage,
+      pageSize: safePageSize,
+    })}`, { revalidate: REVALIDATE_CATALOG_SECONDS });
 
-    const total = firstPages.reduce((sum, item) => sum + Number(item.response.total || 0), 0);
-    const totalPages = Math.max(1, Math.ceil(total / safePageSize));
-    const safePage = Math.min(requestedPage, totalPages);
-    const requiredPerSubcategory = safePage * safePageSize;
-
-    const additionalPages = await Promise.all(firstPages.flatMap(({ subcategory, response }) => {
-      const subcategoryTotal = Number(response.total || 0);
-      const requiredPages = Math.min(
-        Math.ceil(subcategoryTotal / 50),
-        Math.ceil(requiredPerSubcategory / 50),
-      );
-      return Array.from({ length: Math.max(0, requiredPages - 1) }, (_, index) =>
-        fetchJson<D1CatalogResponse>(`/catalog${queryString({
-          category,
-          subcategory,
-          page: index + 2,
-          pageSize: 50,
-        })}`, { revalidate: REVALIDATE_CATALOG_SECONDS }),
-      );
-    }));
-
-    const products = [...firstPages.map((item) => item.response), ...additionalPages]
-      .flatMap((response) => response.products || [])
+    const products = (response.products || [])
       .map(mapD1Product)
       .filter((product) => product.product_code && product.slug);
-    const uniqueProducts = [...new Map(
-      sortNewestProducts(products).map((product) => [product.product_code, product]),
-    ).values()];
-    const offset = (safePage - 1) * safePageSize;
+    const total = Number(response.total || 0);
+    const totalPages = Math.max(1, Number(response.totalPages || Math.ceil(total / safePageSize) || 1));
+    const safePage = Math.min(requestedPage, totalPages);
 
     return {
-      products: uniqueProducts.slice(offset, offset + safePageSize),
+      products,
       total,
-      page: safePage,
-      pageSize: safePageSize,
+      page: Number(response.page || safePage),
+      pageSize: Number(response.pageSize || safePageSize),
       totalPages,
     };
   } catch {
@@ -699,8 +747,9 @@ export async function getCatalogProductBySlugFromD1(slugOrCode: string) {
 export async function getHomeCategoryLatestFromD1(category: string | null, limit = 12): Promise<CatalogProduct[]> {
   if (!isD1WorkerProductSource()) return [];
   const safeLimit = Math.max(1, Math.min(25, limit));
+  const scopeL1Id = category ? resolveLegacyCategoryToL1Id(category) : null;
   const response = await fetchJson<D1CatalogResponse>(
-    `/latest${queryString({ category: category || "", page: 1, pageSize: safeLimit })}`,
+    `/latest${queryString({ category: scopeL1Id || category || "", page: 1, pageSize: safeLimit })}`,
     { revalidate: REVALIDATE_LATEST_SECONDS },
   );
   return removeClearlyWrongProducts(
@@ -710,6 +759,13 @@ export async function getHomeCategoryLatestFromD1(category: string | null, limit
 
 export async function getRelatedProductsFromD1(code: string) {
   if (!isD1WorkerProductSource()) return [];
-  const response = await fetchJson<D1CatalogResponse>(`/related${queryString({ code })}`, { revalidate: 1800 });
-  return (response.products || []).map(mapD1Product);
+  try {
+    const response = await fetchJson<D1CatalogResponse>(`/related${queryString({ code })}`, {
+      revalidate: REVALIDATE_RELATED_SECONDS,
+    });
+    return (response.products || []).map(mapD1Product);
+  } catch {
+    // Never fail the product detail page if related products are temporarily unavailable.
+    return [];
+  }
 }

@@ -17,3 +17,7 @@ database_id = "5dd5465b-5fb6-43e5-81d1-5b73c3130c2f"
 binding = "SELECTION_DB"
 database_name = "linmuse-selections"
 database_id = "21c6af73-1b09-4d4b-812d-045b8bda8ac8"
+
+[[r2_buckets]]
+binding = "PRODUCT_IMAGES"
+bucket_name = "linmuse-products"
